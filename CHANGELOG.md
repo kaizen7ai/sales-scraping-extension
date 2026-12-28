@@ -2,6 +2,11 @@
 
 Versions are MAJOR.MINOR.PATCH: a major change alters how the extension works, a minor one adds a feature, and a patch fixes something.
 
+## 3.0.1 - 2026-12-29
+
+### Changed
+- New icon.
+
 ## 3.0.0 - 2026-12-29
 
 ### Added
