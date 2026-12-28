@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg:#f6f7f9; --card:#fff; --ink:#15181d; --muted:#6b7280; --faint:#9aa1ac;
+    --line:#e5e7eb; --accent:#0a66c2; --accent-soft:#e8f1fb;
+    --yes:#0a7c3f; --yes-soft:#e7f5ed; --no:#b42318; --no-soft:#fdecea;
+    --warn:#9a6700; --warn-soft:#fdf4e3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --card:#1f2229; --ink:#e8eaed; --muted:#9aa2ae; --faint:#6b7280;
+            --line:#2d313a; --accent:#6bb2f5; --accent-soft:#1d2a3a;
+            --yes:#5fd08a; --yes-soft:#16291f; --no:#f08a8a; --no-soft:#2f1b1b;
+            --warn:#e8c17a; --warn-soft:#2e2615; }
+  }
+  * { box-sizing:border-box; }
+  body { width:320px; margin:0; padding:10px; background:var(--bg); color:var(--ink);
+         font:12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  input[type=checkbox] { accent-color:var(--accent); margin:0; }
+  .muted { color:var(--muted); }
+
+  /* Cards: the run on top, then one collapsible card per area. */
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:10px; margin-bottom:8px; }
+
+  /* Header */
+  .head { display:flex; align-items:center; gap:7px; }
+  .head #phase { font-weight:600; font-size:13px; flex:1; }
+  .head #ver { font-size:10px; color:var(--faint); }
+  #session { color:var(--muted); font-size:11px; min-height:16px; margin:2px 0 8px 14px;
+             overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--faint); flex:0 0 auto; }
+  .dot.on { background:var(--yes); box-shadow:0 0 0 3px var(--yes-soft); }
+  .dot.wait { background:var(--warn); } .dot.bad { background:var(--no); }
+
+  /* Numbers */
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
+  .stat { background:var(--bg); border-radius:7px; padding:5px 6px; text-align:center; }
+  .stat b { display:block; font-size:15px; font-variant-numeric:tabular-nums; }
+  .stat span { font-size:10px; color:var(--muted); }
+  .stat.yes { background:var(--yes-soft); } .stat.yes b { color:var(--yes); }
+  .stat.no { background:var(--no-soft); } .stat.no b { color:var(--no); }
+  .stats + .stats { margin-top:6px; grid-template-columns:repeat(3,1fr); }
+
+  /* Buttons */
+  button { width:100%; font:inherit; font-weight:600; min-height:30px; padding:4px 8px;
+           display:inline-flex; align-items:center; justify-content:center; gap:4px;
+           border-radius:7px; border:1px solid var(--accent); background:var(--accent);
+           color:#fff; cursor:pointer; }
+  button:hover { filter:brightness(1.06); }
+  button.ghost { background:transparent; color:var(--ink); border-color:var(--line); font-weight:500; }
+  button.ghost:hover { background:var(--bg); filter:none; }
+  button.pause { background:var(--warn-soft); color:var(--warn); border-color:var(--warn); }
+  button.stop { background:var(--no-soft); color:var(--no); border-color:var(--no); }
+  button.danger { background:transparent; color:var(--no); border-color:transparent;
+                  font-weight:500; font-size:11px; min-height:24px; }
+  button.danger.arm { border-color:var(--no); font-weight:600; }
+  button:disabled { opacity:.45; cursor:not-allowed; filter:none; }
+  .btns { display:flex; gap:6px; margin-top:6px; }
+  .btns.small button { min-height:26px; font-size:11px; }
+
+  /* Messages */
+  .err { color:var(--warn); font-size:11px; word-break:break-word; }
+  .err:empty { display:none; }
+  .card > .err { margin-top:8px; }
+  .body .err { color:var(--muted); }         /* key and bot status lines: information */
+  .warn { color:var(--no); background:var(--no-soft); font-weight:600; font-size:11px;
+          margin-top:8px; padding:6px 8px; border-radius:7px; }
+
+  /* Collapsible sections */
+  details.card { padding:0; }
+  details > summary { list-style:none; display:flex; align-items:center; gap:7px;
+                      padding:9px 10px; cursor:pointer; font-weight:600; user-select:none; }
+  details > summary::-webkit-details-marker { display:none; }
+  details > summary::after { content:"›"; display:inline-block; color:var(--muted);
+                             font-size:15px; line-height:1;
+                             width:10px; text-align:center; transition:transform .15s; }
+  details[open] > summary::after { transform:rotate(90deg); }
+  details > summary .title { flex:1; }
+  .badge { font-size:10px; font-weight:500; color:var(--muted); background:var(--bg);
+           border-radius:999px; padding:1px 7px; max-width:150px;
+           overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .badge.on { color:var(--yes); background:var(--yes-soft); }
+  .badge.wait { color:var(--warn); background:var(--warn-soft); }
+  .body { padding:0 10px 10px; border-top:1px solid var(--line); }
+
+  /* Form rows */
+  .group { padding-top:8px; }
+  .glabel { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted);
+            margin-bottom:3px; }
+  .glabel .name { flex:1; font-weight:600; color:var(--ink); }
+  .glabel label { display:inline-flex; align-items:center; gap:3px; cursor:pointer; }
+  .glabel .mode { font-size:10px; color:var(--faint); }
+  .checks { display:flex; flex-wrap:wrap; gap:4px; }
+  .checks label { display:inline-flex; align-items:center; gap:4px; cursor:pointer;
+                  white-space:nowrap; padding:2px 7px; border:1px solid var(--line);
+                  border-radius:999px; }
+  .checks label:has(input:checked) { border-color:var(--accent); background:var(--accent-soft); }
+  .checks.stack { flex-direction:column; gap:5px; }
+  .checks.stack label, .checks.stack label:has(input:checked) {
+    border:0; padding:0; border-radius:0; background:none; white-space:normal; }
+  .inline { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .num { width:52px; font:inherit; padding:2px 5px; border-radius:6px; text-align:right;
+         border:1px solid var(--line); background:var(--card); color:var(--ink); }
+  .field { width:100%; font:inherit; padding:5px 7px; border-radius:6px;
+           border:1px solid var(--line); background:var(--card); color:var(--ink); }
+  .field:focus, .num:focus { outline:2px solid var(--accent-soft); border-color:var(--accent); }
+  .field:disabled { opacity:.6; }
+  textarea.field { resize:vertical; font-family:ui-monospace,Consolas,monospace; font-size:11px; }
+  /* Keys are credentials: dotted out unless the box is being edited. */
+  .secret:not(:focus) { -webkit-text-security:disc; }
+  @supports not (-webkit-text-security:disc) { .secret:not(:focus) { filter:blur(4px); } }
+  .conn { display:flex; align-items:center; gap:6px; }
+  .conn .val { flex:1; font-size:11px; color:var(--muted); overflow:hidden;
+               text-overflow:ellipsis; white-space:nowrap; }
+  .hint { font-size:10px; color:var(--faint); margin-top:3px; }
+  .foot { display:flex; justify-content:center; }
+</style>
+</head>
+<body>
+  <!-- The run: where it is, the numbers, and the buttons that drive it. -->
+  <div class="card">
+    <div class="head">
+      <span class="dot" id="runDot"></span>
+      <span id="phase">Idle</span>
+      <span id="ver"></span>
+    </div>
+    <div id="session"></div>
+
+    <div class="stats">
+      <div class="stat"><b id="captured">–</b><span>Captured</span></div>
+      <div class="stat"><b id="waiting">–</b><span>Waiting</span></div>
+      <div class="stat"><b id="enriched">–</b><span>Enriched</span></div>
+      <div class="stat"><b id="failed">–</b><span>Failed</span></div>
+    </div>
+    <!-- Skipped: cards the rules rejected without opening a lead page -- the whole point
+         of the card screen, so it is worth seeing what it saved. -->
+    <div class="stats">
+      <div class="stat yes"><b id="yes">–</b><span>YES</span></div>
+      <div class="stat no"><b id="no">–</b><span>NO</span></div>
+      <div class="stat"><b id="skipped">–</b><span>Skipped on card</span></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="leadsSent">–</b><span>Sent</span></div>
+      <div class="stat"><b id="leadsWaiting">–</b><span>Found, not sent</span></div>
+      <div class="stat"><b id="leadsLeft">–</b><span>Left to limit</span></div>
+    </div>
+
+    <!-- Start alone when idle; Pause/Resume beside Stop while a run is alive, so
+         suspending and ending are never the same click. -->
+    <div class="btns">
+      <button id="runBtn">Start</button>
+      <button id="stopBtn" class="stop" hidden>Stop</button>
+    </div>
+    <div class="btns">
+      <button id="dlBtn" class="ghost" disabled title="Leads found since the last download, without repeats">Download .txt</button>
+      <button id="sendBtn" class="ghost" title="Send each qualified lead's first name and URL to the relay server as soon as it is found">Send to server</button>
+    </div>
+    <div class="btns small">
+      <button id="logBtn" class="ghost" disabled title="The last 50 profiles seen: URL, what was read, and why YES or NO">log.txt</button>
+      <button id="histBtn" class="ghost" title="Every lead ever qualified, across all runs">history.txt</button>
+    </div>
+    <div class="warn" id="warn" hidden></div>
+    <!-- Firefox lets people withhold site access, and a run cannot work without it. -->
+    <div class="warn" id="accessWarn" hidden>
+      This browser has not given the extension access to LinkedIn and its services, so a run cannot work.
+      <div class="btns"><button id="accessBtn">Allow access</button></div>
+    </div>
+    <div class="err" id="err"></div>
+  </div>
+
+  <!-- What a lead page must show to qualify. Saved as it is changed, and read for every
+       profile, so a change applies from the next one on. Each group passes on any one
+       ticked box, or on every one with its "All" ticked. -->
+  <details class="card" data-section="filters">
+    <summary><span class="title">Filters</span><span class="badge" id="filtersBadge"></span></summary>
+    <div class="body">
+      <div class="group inline"><span class="glabel"><span class="name">Min. experience</span></span>
+        <span><input id="fYears" class="num" type="number" min="0" max="50" step="1"> yrs</span></div>
+      <div class="group">
+        <div class="glabel"><span class="name">Tech stack</span><span class="mode" id="mStack"></span>
+          <label title="Every ticked box in this group must match"><input type="checkbox" id="aStack"> All</label></div>
+        <div class="checks">
+          <label><input type="checkbox" id="fAI"> AI</label>
+          <label><input type="checkbox" id="fFull"> Full-stack</label>
+          <label><input type="checkbox" id="fData"> Data</label>
+        </div>
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Background</span><span class="mode" id="mBack"></span>
+          <label title="Every ticked box in this group must match"><input type="checkbox" id="aBack"> All</label></div>
+        <div class="checks">
+          <label><input type="checkbox" id="fSpeak"> Speaking</label>
+          <label><input type="checkbox" id="fCompany"> Big company</label>
+          <label><input type="checkbox" id="fUni"> Big university</label>
+        </div>
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Degree</span><span class="mode" id="mDeg"></span>
+          <label title="Every ticked box in this group must match"><input type="checkbox" id="aDeg"> All</label></div>
+        <div class="checks">
+          <label><input type="checkbox" id="fBS"> BS</label>
+          <label><input type="checkbox" id="fMS"> MS</label>
+          <label><input type="checkbox" id="fPhD"> PhD</label>
+          <label><input type="checkbox" id="fMBA"> MBA</label>
+        </div>
+      </div>
+      <!-- Run on the search card, before a lead page is opened. Unticked, that check is
+           skipped and the card goes on to its lead page. -->
+      <div class="group">
+        <div class="glabel"><span class="name">Card checks</span></div>
+        <div class="checks">
+          <label title="Reject a card whose title is not a software role (rules.js)"><input type="checkbox" id="fCardTitle"> Card title check</label>
+          <label title="Screen names against group.md, using the Grouping boxes below (prefilter.js)"><input type="checkbox" id="fNameScreen"> Name screen</label>
+        </div>
+      </div>
+      <!-- prefilter.js. Nothing ticked, or Name screen off: no name screen at all. -->
+      <div class="group">
+        <div class="glabel"><span class="name">Grouping</span><span class="mode" id="mGroup"></span>
+          <label title="Every ticked box in this group must match"><input type="checkbox" id="aGroup"> All</label></div>
+        <div class="checks">
+          <label title="First and last name against group.md"><input type="checkbox" id="fG1"> 1</label>
+          <label><input type="checkbox" id="fG2"> 2</label>
+          <label><input type="checkbox" id="fG3"> 3</label>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <!-- AI judges the role, tech stack and background of profiles that passed the
+       keyword checks. No key working: the keyword rules decide, as with this off. -->
+  <details class="card" data-section="ai">
+    <summary><span class="title">AI check</span><span class="badge" id="aiBadge">Off</span></summary>
+    <div class="body">
+      <div class="group checks stack">
+        <label><input type="checkbox" id="aiOn"> Use AI for profiles that pass the keywords</label>
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Provider</span></div>
+        <select id="aiProvider" class="field">
+          <option value="gemini">Gemini (Google)</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+        </select>
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">API keys</span><span>one per line, tried in order</span></div>
+        <textarea id="aiKeys" class="field secret" rows="3" spellcheck="false" autocomplete="off"
+                  placeholder="AIza..."></textarea>
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Model</span></div>
+        <select id="aiModel" class="field"></select>
+      </div>
+      <div class="btns"><button id="aiCheckBtn" class="ghost">Check keys and load models</button></div>
+      <div class="err" id="aiStatus" style="margin-top:6px"></div>
+    </div>
+  </details>
+
+  <!-- The relay: which copy this is, registered or not, and its channel. Sending needs
+       both. The name is fixed once registered: Forget, then Register again, to change it. -->
+  <details class="card" data-section="server">
+    <summary><span class="dot" id="relayDot"></span><span class="title">Server</span>
+      <span class="badge" id="relayState">Not registered</span></summary>
+    <div class="body">
+      <div class="group">
+        <div class="glabel"><span class="name">Extension name</span></div>
+        <input id="nameIn" class="field" type="text" maxlength="60" placeholder="LinkedIn Harvester">
+      </div>
+      <div class="btns">
+        <button id="regBtn" class="ghost">Register</button>
+        <button id="relayResetBtn" class="ghost" hidden title="Forget this registration on this side">Forget</button>
+      </div>
+    </div>
+  </details>
+
+  <!-- The user's own bot: run events, lead URLs in batches, the end-of-search report,
+       and commands when switched on. Empty token = no messages. -->
+  <details class="card" data-section="telegram">
+    <summary><span class="title">Telegram</span><span class="badge" id="tgBadge">Not set up</span></summary>
+    <div class="body">
+      <div class="group">
+        <div class="glabel"><span class="name">Bot token</span></div>
+        <input id="tgToken" class="field" type="password" autocomplete="off" placeholder="123456:ABC...">
+      </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Chat ID</span><span>groups start with -100</span></div>
+        <input id="tgChat" class="field" type="text" autocomplete="off" placeholder="-1001234567890">
+      </div>
+      <div class="group checks stack">
+        <label title="Starts, stops and why, pauses, sleep, wake-up, AI and server problems"><input type="checkbox" id="tgEvents"> Send run events and issues</label>
+        <label title="/status /start /stop /pause /resume /wake from this chat. Needs a bot of its own: two copies cannot read one bot."><input type="checkbox" id="tgCommands"> Accept commands from this chat</label>
+      </div>
+      <div class="group inline"><span class="glabel"><span class="name">Send lead URLs every</span></span>
+        <span><input id="tgBatch" class="num" type="number" min="0" max="200" step="1"
+                     title="0 = no lead messages. What is left over is sent when the run pauses or ends."> leads</span></div>
+      <div class="group inline"><span class="glabel"><span class="name">Pause after</span></span>
+        <span><input id="leadLimit" class="num" type="number" min="0" step="1"> new leads</span></div>
+      <div class="hint">Needed to Start or Resume. 0 = no limit. Cleared when reached.</div>
+      <div class="btns"><button id="tgTestBtn" class="ghost">Send test message</button></div>
+      <div class="err" id="tgStatus" style="margin-top:6px"></div>
+    </div>
+  </details>
+
+  <div class="foot">
+    <button id="clearBtn" class="danger" title="Discards this run's results. Nothing is kept between runs anyway.">Clear results</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

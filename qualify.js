@@ -1,0 +1,419 @@
+/**
+ * The qualification decision.
+ *
+ * Pure: no DOM, no chrome.*, no storage, so it runs under Node for the tests and in the
+ * extension for real verdicts. Anything needing the browser belongs to the caller.
+ */
+
+const UNKNOWN = "(unknown)";
+
+// A LinkedIn "generated summary" stands in for a headline when the person wrote none.
+// It names an employer and a school but never a job, so it cannot support a verdict.
+const GENERATED_HEADLINE = /^\s*(experience|education)\s*:/i;
+
+function clean(v) {
+  return String(v ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function field(prospect, key) {
+  const v = prospect ? prospect[key] : undefined;
+  return v === undefined ? null : v;
+}
+
+/**
+ * The text describing what this person does now.
+ *
+ * The title, or the headline when there is no title. The headline is only a fallback
+ * because it carries slogans and skill lists -- "ex-consultant", "building for
+ * designers" -- and matching rules against that prose rejects people for words that
+ * were never their job.
+ */
+export function currentRole(prospect) {
+  const title = clean(field(prospect, "title"));
+  if (title && title !== UNKNOWN) return title;
+  const headline = clean(field(prospect, "headline"));
+  if (!headline || headline === UNKNOWN || GENERATED_HEADLINE.test(headline)) return "";
+  return headline;
+}
+
+/** Roles as an array, whether they arrived as JSON text or already parsed. */
+function rolesOf(prospect) {
+  const raw = field(prospect, "roles_json") ?? field(prospect, "roles");
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Every job title on this prospect: the current one plus the whole history. */
+export function historyRoles(prospect) {
+  const titles = [clean(field(prospect, "title"))];
+  for (const r of rolesOf(prospect)) {
+    if (r && typeof r === "object") titles.push(clean(r.title));
+  }
+  return titles.filter((t) => t && t !== UNKNOWN);
+}
+
+/**
+ * Career length in months, inferred from the earliest year in the role history.
+ *
+ * A fallback for profiles whose lead page stated no total. Deliberately generous: it
+ * measures from the earliest year found to today, which over-counts if a role is listed
+ * out of order. Since this number can only ever *reject* someone, over-counting is the
+ * safe direction to be wrong in.
+ */
+function monthsFromHistory(prospect, today = new Date()) {
+  const roles = rolesOf(prospect);
+  if (!roles.length) return null;
+  const years = [];
+  for (const r of roles) {
+    if (!r || typeof r !== "object") continue;
+    for (const f of ["dates", "duration"]) {
+      const text = String(r[f] ?? "");
+      for (const m of text.matchAll(/\b(19[7-9]\d|20[0-4]\d)\b/g)) years.push(Number(m[1]));
+    }
+  }
+  if (!years.length) return null;
+  return Math.max(0, (today.getFullYear() - Math.min(...years)) * 12);
+}
+
+/** Total professional experience, or null when the profile does not say. */
+export function experienceMonths(prospect, today = new Date()) {
+  const stated = field(prospect, "experience_months");
+  // Truthy, not just non-null: a stated zero means "not stated", so it falls through to
+  // the history rather than rejecting someone on a number nobody wrote down.
+  if (stated) return Math.trunc(Number(stated));
+  return monthsFromHistory(prospect, today);
+}
+
+/**
+ * The first keyword found as a whole word in `text`, or null.
+ *
+ * Whole-word so "Securities Analyst" in finance does not trip "security", and
+ * "Designer" does not fire on "Design Systems Engineer"... which it would, so the
+ * ordering of the rules is what protects that case, not the matcher.
+ *
+ * A space in a keyword matches any run of whitespace, so "entry level" still matches a
+ * title that arrived with a newline or a double space in it.
+ */
+export function matches(text, keywords) {
+  for (const kw of keywords || []) {
+    if (new RegExp(termPattern(kw)).test(text)) return kw;
+  }
+  return null;
+}
+
+function termPattern(kw) {
+  const escaped = String(kw).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return "(?<![a-z0-9])" + escaped.replace(/ /g, "\\s+") + "(?![a-z0-9])";
+}
+
+/** A pack's entries as terms, each a list of its spellings. */
+function termsOf(pack) {
+  return (pack || []).map((e) => (Array.isArray(e) ? e : [e]));
+}
+
+/** Every spelling in a pack, for checks that only ask whether any of them is there. */
+export function spellings(pack) {
+  return termsOf(pack).flat();
+}
+
+/**
+ * The different terms of `pack` that `text` names, each as the spelling found.
+ *
+ * Longest spellings first, and each match is blanked once counted, so "generative ai"
+ * is one term rather than two with the "ai" inside it. An "AI" elsewhere in the text is
+ * still there to count -- though, being a spelling of a term already found, as nothing.
+ */
+export function distinctTerms(text, pack) {
+  const all = termsOf(pack)
+    .flatMap((term, i) => term.map((s) => [String(s), i]))
+    .sort((a, b) => b[0].length - a[0].length);
+  let rest = text;
+  const found = new Map();
+  for (const [s, i] of all) {
+    const re = new RegExp(termPattern(s), "g");
+    if (!re.test(rest)) continue;
+    if (!found.has(i)) found.set(i, s);
+    rest = rest.replace(re, " ");
+  }
+  return [...found.values()];
+}
+
+/** Half-to-even, matching the original scorer this threshold was carried over from. */
+function roundHalfToEven(x) {
+  const floor = Math.floor(x);
+  const diff = x - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+
+/**
+ * A verdict is yes or no. There is no third answer.
+ *
+ * There used to be: a profile we could not read was held back as "needs a human look",
+ * on the principle that missing data should not reject anyone. That queue is gone by
+ * choice -- anything not positively qualified is rejected, and an unreadable profile
+ * is simply one of those. The `disqualifier` still records WHY, so a run that rejects
+ * everything for unreadable_role is diagnosable as a rendering problem rather than a
+ * persona that matched nobody.
+ *
+ * It carries no confidence number either. A rule is not sure of anything; it either
+ * matched or it did not.
+ */
+function verdict(fit, reason, disqualifier = null) {
+  return { fit, reasons: [reason], disqualifiers: disqualifier ? [disqualifier] : [] };
+}
+
+/** Quote a string for a reason line, preferring single quotes. */
+function repr(s) {
+  const str = String(s);
+  return str.includes("'") && !str.includes('"') ? `"${str}"` : `'${str.replace(/'/g, "\\'")}'`;
+}
+
+/** 5 rather than 5.0, while 4.5 stays 4.5. */
+function fmtG(n) {
+  return String(Number(n));
+}
+
+/**
+ * Does this title name a software role?
+ *
+ * Returns the matching term, or null. A role term alone passes, and either kind fails
+ * if the title names a field that is not software -- "Civil Engineer", "Interior
+ * Architect". A broad term (project manager, consultant) needs software beside it:
+ * in the title, or, when `profile` text is given, anywhere in the profile. Without
+ * `profile` -- the search card -- a broad term passes on its own, to be judged again
+ * once the lead page has been read.
+ */
+export function softwareRole(title, rules, profile = null) {
+  const t = clean(title);
+  if (!t || t === UNKNOWN) return null;
+  if (matches(t, rules.non_software_fields)) return null;
+  const direct = matches(t, rules.role_terms);
+  if (direct) return direct;
+  const broad = matches(t, rules.role_terms_need_software);
+  if (!broad) return null;
+  if (profile === null) return broad;
+  if (matches(t, rules.software_context)) return broad;
+  if (matches(profile, rules.software_profile_terms)) return broad;
+  for (const pack of Object.values(rules.stacks || {})) {
+    if (matches(profile, spellings(pack))) return broad;
+  }
+  return null;
+}
+
+/** All the text a profile has, lower-cased, for the "anywhere in the profile" checks. */
+function profileText(p) {
+  const parts = [field(p, "title"), field(p, "headline"), field(p, "about"),
+                 field(p, "company"), field(p, "experience_text"), field(p, "skills_text"),
+                 field(p, "education_text"), field(p, "volunteering_text")];
+  for (const r of rolesOf(p)) if (r) parts.push(r.title, r.company, r.description);
+  return clean(parts.filter(Boolean).join(" \n "));
+}
+
+/** Every employer in the history, current one included. */
+function companiesOf(p) {
+  const list = [field(p, "company")];
+  for (const r of rolesOf(p)) if (r) list.push(r.company);
+  return list.map(clean).filter(Boolean);
+}
+
+function educationOf(p) {
+  const e = field(p, "education");
+  return Array.isArray(e) ? e : [];
+}
+
+/** The term by which any education entry shows this kind of degree, or null. */
+function degreeFound(p, kind, rules) {
+  const mbaWords = /master of business administration|\bm\.?b\.?a\b|\bemba\b/gi;
+  for (const entry of educationOf(p)) {
+    const text = clean([entry.school, entry.degree, entry.detail].filter(Boolean).join(" "));
+    // An MBA is a master's too, but it is asked for separately: do not let it pass for
+    // an MS.
+    const seen = kind === "ms" ? text.replace(mbaWords, " ") : text;
+    const kw = matches(seen, rules.degrees[kind] || []);
+    if (kw) return kw;
+  }
+  return null;
+}
+
+const STACK_NAMES = { ai: "AI", fullstack: "Full-stack", data: "Data" };
+const DEGREE_NAMES = { bs: "BS", ms: "MS", phd: "PhD", mba: "MBA" };
+
+/**
+ * The whole qualification decision for a lead page. Pure function of the profile, the
+ * term lists and the popup's filters.
+ *
+ * Every check must pass. Each failure names itself, so the log says why.
+ */
+export function classify(prospect, rules, filters = {}, today = new Date()) {
+  const q = rules;
+  const f = filters;
+  const passed = [];
+
+  // The card's title test again: a card with no title was let through unread.
+  const role = currentRole(prospect);
+  if (!role) {
+    return verdict(false, "No job title could be read from the profile", "unreadable_role");
+  }
+  const text = profileText(prospect);
+  const roleKw = softwareRole(role, q, text);
+  if (!roleKw) {
+    return verdict(false, `Current role ${repr(role)} is not a software role`,
+                   "not_a_software_role");
+  }
+  passed.push(repr(role));
+
+  const failed = excludedStep(text, q) || yearsStep(prospect, f, today, passed);
+  if (failed) return failed;
+
+  // Three groups of ticked checks. Inside a group any one passing is enough, unless the
+  // group's AND is ticked; the groups themselves must all pass. A group with nothing
+  // ticked is not asked.
+  const all = f.all || {};
+  const groups = [
+    [stackChecks(text, q, f), all.stacks, "no_tech_stack"],
+    [backgroundChecks(prospect, text, q, f), all.background, "no_background"],
+    [degreeChecks(prospect, q, f), all.degrees, "no_degree"],
+  ];
+  for (const [checks, every, code] of groups) {
+    const miss = groupStep(checks, every, code, passed);
+    if (miss) return miss;
+  }
+
+  return verdict(true, passed.join("; "));
+}
+
+/**
+ * The keyword checks that stay keyword checks when the AI check is on: a readable
+ * title, no excluded term, the minimum years and the degree boxes. What is left --
+ * whether the role is really software, the tech stack, the background -- is the AI's
+ * to judge, so this does not ask it.
+ *
+ * Returns a rejection, or a pass whose reason lists what it checked.
+ */
+export function precheck(prospect, rules, filters = {}, today = new Date()) {
+  const f = filters;
+  const passed = [];
+  const role = currentRole(prospect);
+  if (!role) {
+    return verdict(false, "No job title could be read from the profile", "unreadable_role");
+  }
+  passed.push(repr(role));
+  const failed = excludedStep(profileText(prospect), rules) ||
+                 yearsStep(prospect, f, today, passed) ||
+                 groupStep(degreeChecks(prospect, rules, f), (f.all || {}).degrees,
+                           "no_degree", passed);
+  return failed || verdict(true, passed.join("; "));
+}
+
+// The steps classify and precheck share. Each returns a rejection, or null and adds
+// what it found to `passed`.
+
+function excludedStep(text, q) {
+  const excluded = matches(text, q.exclude_anywhere);
+  return excluded
+    ? verdict(false, `Profile mentions ${repr(excluded)}`, "excluded_term")
+    : null;
+}
+
+function yearsStep(prospect, f, today, passed) {
+  const months = experienceMonths(prospect, today);
+  const need = roundHalfToEven((Number(f.min_years) || 0) * 12);
+  if (!need) return null;
+  if (months === null) {
+    return verdict(false, "Years of experience could not be read", "unreadable_experience");
+  }
+  if (months < need) {
+    return verdict(false,
+      `${(months / 12).toFixed(1)} years of experience, under the ` +
+      `${fmtG(f.min_years)}-year minimum`, "under_minimum_experience");
+  }
+  passed.push(`${(months / 12).toFixed(1)} years`);
+  return null;
+}
+
+function groupStep(checks, every, code, passed) {
+  if (!checks.length) return null;
+  const misses = checks.filter((c) => !c.hit);
+  const hits = checks.filter((c) => c.hit);
+  if (every ? misses.length : !hits.length) {
+    return verdict(false, misses.map((c) => c.miss).join("; "), code);
+  }
+  passed.push(hits.map((c) => c.hit).join(", "));
+  return null;
+}
+
+// Each of these returns one {hit, miss} per ticked box: `hit` names what was found, or
+// is null, and `miss` says what was missing.
+
+function stackChecks(text, q, f) {
+  return Object.keys(STACK_NAMES).filter((k) => f.stacks && f.stacks[k]).map((k) => {
+    const name = STACK_NAMES[k];
+    const need = (q.stack_min_terms || {})[k] || 1;
+    const found = distinctTerms(text, q.stacks[k]);
+    const list = found.map(repr).join(", ");
+    if (found.length >= need) return { hit: `${name}: ${list}` };
+    return { hit: null, miss: found.length
+      ? `${name}: only ${list}, ${need} different terms needed`
+      : `No ${name} terms in the profile` };
+  });
+}
+
+function backgroundChecks(prospect, text, q, f) {
+  const checks = [];
+  if (f.speaking) {
+    const kw = matches(text, q.speaking);
+    checks.push({ hit: kw && `speaking: ${repr(kw)}`,
+                  miss: "Nothing about speaking, teaching or mentoring" });
+  }
+  if (f.big_company) {
+    let kw = null;
+    for (const c of companiesOf(prospect)) { kw = matches(c, q.big_companies); if (kw) break; }
+    checks.push({ hit: kw && `company: ${repr(kw)}`, miss: "No big company in the experience" });
+  }
+  if (f.big_university) {
+    let kw = null;
+    for (const e of educationOf(prospect)) {
+      kw = matches(clean(e.school), q.big_universities);
+      if (kw) break;
+    }
+    checks.push({ hit: kw && `university: ${repr(kw)}`,
+                  miss: "No big university in the education" });
+  }
+  return checks;
+}
+
+function degreeChecks(prospect, q, f) {
+  return Object.keys(DEGREE_NAMES).filter((k) => f.degrees && f.degrees[k]).map((k) => ({
+    hit: degreeFound(prospect, k, q) && `degree: ${DEGREE_NAMES[k]}`,
+    miss: `No ${DEGREE_NAMES[k]} in the education`,
+  }));
+}
+
+/** YES or NO. Anything not positively qualified is a rejection. */
+export function verdictOf(res) {
+  return res.fit ? "YES" : "NO";
+}
+
+/**
+ * Judge a search card, before any lead page has been opened: its title, and nothing
+ * else.
+ *
+ * Returns a rejection verdict, or null meaning "open the lead page". A card with no
+ * title is null too: the lead page is routinely richer than the card, and rejecting on
+ * a blank is rejecting on our own missing data.
+ */
+export function screenCard(card, rules) {
+  const title = clean(field(card, "title"));
+  if (!title || title === UNKNOWN) return null;
+  if (softwareRole(title, rules)) return null;
+  return verdict(false, `Card title ${repr(title)} is not a software role`,
+                 "not_a_software_role");
+}
