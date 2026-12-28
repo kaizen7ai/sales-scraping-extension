@@ -83,7 +83,7 @@ const escape = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;
 // The name that heads every message: with several copies reporting to one chat, it says
 // which one is speaking.
 const NAME = "workerName";
-const DEFAULT_NAME = "LinkedIn Harvester";
+const DEFAULT_NAME = "TalentCheck";
 
 export async function getName() {
   const stored = await chrome.storage.local.get(NAME);

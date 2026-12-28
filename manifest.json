@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "LinkedIn Harvester",
-  "version": "3.0.1",
+  "name": "TalentCheck",
+  "version": "3.0.2",
   "description": "Reads Sales Navigator search results, has AI check each profile against your description, and sends matches to Telegram.",
   "permissions": [
     "tabs",
@@ -60,7 +60,7 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "LinkedIn Harvester",
+    "default_title": "TalentCheck",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",

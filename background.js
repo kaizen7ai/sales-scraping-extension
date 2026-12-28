@@ -824,7 +824,7 @@ async function runEnrich(cfg, limit = 0) {
         closedInARow++;
         if (closedInARow >= 3) {
           return stop("the reading window was closed 3 times in a row - leave the " +
-                      "LinkedIn Harvester window open while a run is going");
+                      "TalentCheck window open while a run is going");
         }
         noteEvent("The reading window was closed - opened a new one and trying " +
                   `${lead.full_name || "the same lead"} again`);

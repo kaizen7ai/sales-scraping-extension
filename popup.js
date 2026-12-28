@@ -402,7 +402,7 @@ chrome.runtime.sendMessage({ type: "GET_AI" }).then((a) => { if (a) showAi(a); }
 
 function showSettings(st) {
   // The default is the placeholder, so an empty box means "unnamed".
-  $("nameIn").value = st.name === "LinkedIn Harvester" ? "" : st.name;
+  $("nameIn").value = st.name === "TalentCheck" ? "" : st.name;
   $("tgToken").value = st.telegram.token;
   $("tgChat").value = st.telegram.chatId;
   $("tgEvents").checked = st.telegram.events !== false;

@@ -142,7 +142,7 @@ export async function historyText() {
   const entries = Object.values(h).sort((a, b) => a.first - b.first);
   if (!entries.length) return { ok: false, error: "the history is empty" };
   const lines = [
-    "LinkedIn Harvester - history of every qualified lead",
+    "TalentCheck - history of every qualified lead",
     `${entries.length} lead(s). Found | name | title | URL | where it went (New York time)`,
     "",
   ];

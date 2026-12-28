@@ -1,4 +1,4 @@
-# LinkedIn Harvester
+# TalentCheck
 
 A Manifest V3 browser extension for Chrome and Firefox. It reads LinkedIn Sales Navigator search results in your logged-in browser, uses AI to check each person against your description of who you want, and gives you the profile URLs of those who qualify. It works for any profession.
 
