@@ -24,7 +24,7 @@ export const DEFAULT_CONFIG = {
     //
     // What ends a run that never reaches the cap is then the result set itself. Sales
     // Navigator stops paging at around 100 pages, so that is the practical ceiling --
-    // ~2,500 cards and, at the current screen, ~800 lead pages. Set a number here if
+    // ~2,500 cards, each with a lead page to open. Set a number here if
     // that is further than you want a thin search to carry you.
     max_pages: 0,
     page_timeout_ms: 30000,

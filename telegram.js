@@ -2,7 +2,7 @@
  * Telegram: the user's own bot, told what the run is doing.
  *
  *   events   every run event -- start, stop and why, pause, sleep, wake, the AI check
- *            going down -- and the relay's notices, as they happen
+ *            going down -- as they happen
  *   leads    every N newly qualified leads (N set in the popup), their URLs in one
  *            message; whatever is left over goes out when the run pauses or ends
  *   finish   one message when a run has gone through its whole search
@@ -20,6 +20,8 @@
  * A failed send is recorded for the popup, never turned into a run event: an event is
  * forwarded here, so a failure reported as one would only fail again.
  */
+
+import { markSentInHistory } from "./history.js";
 
 const KEY = "telegram";
 const STATUS = "telegramStatus";     // { ok, error, at } of the last send
@@ -78,10 +80,18 @@ export async function telegramStatus() {
 const escape = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
   .replace(/>/g, "&gt;");
 
-async function workerName() {
-  // relay.js's setting, read directly: relay.js imports this file.
-  const stored = await chrome.storage.local.get("workerName");
-  return String(stored.workerName || "").trim() || "LinkedIn Harvester";
+// The name that heads every message: with several copies reporting to one chat, it says
+// which one is speaking.
+const NAME = "workerName";
+const DEFAULT_NAME = "LinkedIn Harvester";
+
+export async function getName() {
+  const stored = await chrome.storage.local.get(NAME);
+  return String(stored[NAME] || "").trim() || DEFAULT_NAME;
+}
+
+export async function setName(name) {
+  await chrome.storage.local.set({ [NAME]: String(name || "").trim() });
 }
 
 /**
@@ -129,25 +139,15 @@ function inTurn(job) {
   return next;
 }
 
-const recent = new Map();             // message -> when it was last forwarded
-
 /**
  * Forward a run event or issue, if the bot is set up and events are on. Not awaited by
  * callers that must not wait on Telegram.
- *
- * `dedupeMs` holds back the same text within that window: for issues that repeat on
- * every retry, such as the relay being unreachable.
  */
-export function notifyEvent(message, { dedupeMs = 0 } = {}) {
+export function notifyEvent(message) {
   return inTurn(async () => {
     const t = await getTelegram();
     if (!t.token || !t.chatId || !t.events) return { ok: false, skipped: true };
-    const text = String(message);
-    const now = Date.now();
-    if (dedupeMs && recent.get(text) > now - dedupeMs) return { ok: false, skipped: true };
-    recent.set(text, now);
-    if (recent.size > 200) recent.delete(recent.keys().next().value);
-    const r = await notifyTelegram(`<b>${escape(await workerName())}</b>\n${escape(text)}`, "HTML");
+    const r = await notifyTelegram(`<b>${escape(await getName())}</b>\n${escape(message)}`, "HTML");
     await sleep(GAP_MS);
     return r;
   });
@@ -168,7 +168,7 @@ export function leadMessages(name, leads, heading) {
 }
 
 async function sendLeads(list, heading) {
-  const name = await workerName();
+  const name = await getName();
   for (const text of leadMessages(name, list, heading)) {
     const r = await notifyTelegram(text, "HTML");
     await sleep(GAP_MS);
@@ -215,6 +215,7 @@ export function queueLead({ url, name }) {
       const gone = new Set(sent.map((l) => l.url));
       await chrome.storage.local.set({ [LEADS]: (await storedLeads()).filter((l) => !gone.has(l.url)) });
       await addSent(sent.length);
+      await markSentInHistory([...gone]);
     }
     return r;
   });
@@ -230,6 +231,7 @@ export function flushLeadBatch(why = "run ended") {
     if (r.ok) {
       await chrome.storage.local.set({ [LEADS]: [] });
       await addSent(list.length);
+      await markSentInHistory(list.map((l) => l.url));
     }
     return r;
   });
@@ -359,7 +361,7 @@ export async function pollCommands(handle) {
         catch (e) { reply = `That failed: ${escape((e && e.message) || e)}`; }
         if (reply) {
           await inTurn(async () => {
-            await notifyTelegram(`<b>${escape(await workerName())}</b>\n${reply}`, "HTML",
+            await notifyTelegram(`<b>${escape(await getName())}</b>\n${reply}`, "HTML",
               { reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true } });
             await sleep(GAP_MS);
           });
@@ -393,7 +395,7 @@ export function boxTable(headers, rows) {
  * and the question.
  *
  * Profiles: captured from the search; Enriched: lead pages read in full; Leads: the
- * ones that qualified; Sent: how many of those the server has.
+ * ones that qualified; Sent: lead URLs sent to this chat since the run was started.
  */
 export function finishedMessage({ captured, enriched, leads, sent }) {
   const table = boxTable(["Profiles", "Enriched", "Leads", "Sent"],

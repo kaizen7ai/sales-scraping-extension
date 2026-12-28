@@ -2,9 +2,8 @@
  * The history: every lead that ever qualified, across every run, one entry per result
  * URL. Never cleared -- a new run, Clear results and downloads all leave it alone.
  *
- * It is what keeps the download list free of repeats: with sending to the server off,
- * a lead whose URL is already here is not added to the download again. With sending
- * on there is no check; the lead goes to the server and is recorded here regardless.
+ * It is what keeps repeats out: a lead whose URL is already here is not added to the
+ * download or sent to Telegram again.
  *
  * Alongside it, the download list: the leads added since the last download. A download
  * empties it, so each download.txt holds only what is new since the one before.
@@ -59,10 +58,11 @@ export async function recordLead({ url, name, title }) {
   });
 }
 
-export async function markSentInHistory(url) {
+/** Note when these leads went out in a Telegram message. */
+export async function markSentInHistory(urls) {
   return withStore(HISTORY, {}, (h) => {
-    if (!h[url] || h[url].sentAt) return null;
-    h[url] = { ...h[url], sentAt: Date.now() };
+    const now = Date.now();
+    for (const u of urls) if (h[u] && !h[u].sentAt) h[u] = { ...h[u], sentAt: now };
     return h;
   });
 }
@@ -100,10 +100,10 @@ export async function downloaded(urls) {
 
 /**
  * First start after the history was added: fill it from what is already known -- the
- * current run's qualified leads and anything waiting in the outbox -- so the duplicate
- * check has a past to check against. Runs once.
+ * current run's qualified leads -- so the duplicate check has a past to check against.
+ * Runs once.
  */
-export async function seedHistory(leads, sent) {
+export async function seedHistory(leads) {
   const stored = await chrome.storage.local.get(HISTORY);
   if (stored[HISTORY]) return;
   await withStore(HISTORY, {}, (h) => {
@@ -112,10 +112,26 @@ export async function seedHistory(leads, sent) {
       if (!l || !l.url || h[l.url]) continue;
       h[l.url] = { url: l.url, name: l.name || null, title: l.title || null,
                    first: l.at || now, last: l.at || now, times: 1,
-                   sentAt: sent.has(l.url) ? now : null, downloadedAt: null };
+                   sentAt: null, downloadedAt: null };
     }
     return h;
   });
+}
+
+/**
+ * Leads an earlier version queued for its relay server and never sent: put those not
+ * downloaded yet on the download list, then drop everything the relay stored. The keys
+ * go last, so an interrupted move starts again. Does nothing once they are gone.
+ */
+export async function adoptRelayLeads() {
+  const { relayOutbox } = await chrome.storage.local.get("relayOutbox");
+  for (const l of relayOutbox || []) {
+    if (!l || !l.url) continue;
+    const e = await historyEntry(l.url);
+    if (!e) await recordLead(l);
+    if (!e || !e.downloadedAt) await addToDownload(l);
+  }
+  await chrome.storage.local.remove(["relay", "relaySent", "relayOutbox"]);
 }
 
 // --- history.txt ------------------------------------------------------------------

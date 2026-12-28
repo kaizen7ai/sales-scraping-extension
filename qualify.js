@@ -187,11 +187,9 @@ function fmtG(n) {
  * Returns the matching term, or null. A role term alone passes, and either kind fails
  * if the title names a field that is not software -- "Civil Engineer", "Interior
  * Architect". A broad term (project manager, consultant) needs software beside it:
- * in the title, or, when `profile` text is given, anywhere in the profile. Without
- * `profile` -- the search card -- a broad term passes on its own, to be judged again
- * once the lead page has been read.
+ * in the title, or anywhere in the `profile` text.
  */
-export function softwareRole(title, rules, profile = null) {
+export function softwareRole(title, rules, profile) {
   const t = clean(title);
   if (!t || t === UNKNOWN) return null;
   if (matches(t, rules.non_software_fields)) return null;
@@ -199,7 +197,6 @@ export function softwareRole(title, rules, profile = null) {
   if (direct) return direct;
   const broad = matches(t, rules.role_terms_need_software);
   if (!broad) return null;
-  if (profile === null) return broad;
   if (matches(t, rules.software_context)) return broad;
   if (matches(profile, rules.software_profile_terms)) return broad;
   for (const pack of Object.values(rules.stacks || {})) {
@@ -257,7 +254,6 @@ export function classify(prospect, rules, filters = {}, today = new Date()) {
   const f = filters;
   const passed = [];
 
-  // The card's title test again: a card with no title was let through unread.
   const role = currentRole(prospect);
   if (!role) {
     return verdict(false, "No job title could be read from the profile", "unreadable_role");
@@ -400,20 +396,4 @@ function degreeChecks(prospect, q, f) {
 /** YES or NO. Anything not positively qualified is a rejection. */
 export function verdictOf(res) {
   return res.fit ? "YES" : "NO";
-}
-
-/**
- * Judge a search card, before any lead page has been opened: its title, and nothing
- * else.
- *
- * Returns a rejection verdict, or null meaning "open the lead page". A card with no
- * title is null too: the lead page is routinely richer than the card, and rejecting on
- * a blank is rejecting on our own missing data.
- */
-export function screenCard(card, rules) {
-  const title = clean(field(card, "title"));
-  if (!title || title === UNKNOWN) return null;
-  if (softwareRole(title, rules)) return null;
-  return verdict(false, `Card title ${repr(title)} is not a software role`,
-                 "not_a_software_role");
 }

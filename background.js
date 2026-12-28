@@ -2,14 +2,14 @@
  * Service worker: drives the two stages against the client's logged-in session.
  *
  *   CAPTURE  walks a Sales Navigator search result set. Reads cards, clicks the real
- *            Next button, scores each card. ~1 page load per 25 leads.
- *   ENRICH   opens each lead page that survived the card screen, reads the full
+ *            Next button. ~1 page load per 25 leads.
+ *   ENRICH   opens the lead page of everyone captured, reads the full
  *            profile, scores it. 1 page load per person -- the expensive, exposed stage.
  *
  * Scoring is keyword rules (qualify.js) and the run's results live in
- * chrome.storage.local (results.js). The deliverable is each qualified lead's first name
- * and URL, sent to the relay server (relay.js) one at a time as they are found when
- * sending is on, and downloadable as a .txt either way. Nothing is kept between runs:
+ * chrome.storage.local (results.js). The deliverable is each qualified lead's URL, sent
+ * to the user's Telegram chat in batches when a bot is set up (telegram.js), and
+ * downloadable as a .txt either way. Only the history is kept between runs (history.js):
  * the next Start replaces the last result set.
  *
  * Two rules matter more than anything else here:
@@ -18,34 +18,30 @@
  *      error and carried on: 2,168 attempts against 1,985 failures, hours of requests
  *      into a login wall. That pattern is far more visible than the reading it was
  *      attempting, so the breaker is not optional and not user-tunable downward here.
- *   2. Capture is cheap and enrichment is not. Every card the screen can reject is a
- *      lead page not opened on the client's account, so the screen runs first.
+ *   2. Capture is cheap and enrichment is not: one page load per ~25 people against one
+ *      per person, on the client's own account.
  *
  * MV3 kills idle service workers, so no state lives in memory -- everything that must
  * survive a restart is in chrome.storage, and every loop is re-entrant.
  */
 
-import { classify, precheck, screenCard, verdictOf } from "./qualify.js";
+import { classify, precheck, verdictOf } from "./qualify.js";
 import * as ai from "./ai.js";
-import { parseTenure } from "./tenure.js";
-import { safeShouldEnrich, loadGroups } from "./prefilter.js";
 import { DEFAULT_RULES } from "./rules.js";
 import { loadConfig } from "./config.js";
 import * as results from "./results.js";
-import * as relay from "./relay.js";
 import { notifyTelegram, finishedMessage, getTelegram, setTelegram, notifyEvent as tgEvent,
          queueLead, flushLeadBatch, telegramStatus, pollCommands, pollStatus, pollNote,
-         escapeHtml, leadsSent, resetLeadsSent } from "./telegram.js";
+         escapeHtml, leadsSent, resetLeadsSent, getName, setName } from "./telegram.js";
 import { NEED_LIMIT, parseLimit, getLimit, setLimit, countLead, resetCounts,
          leadProgress } from "./leadlimit.js";
 import * as history from "./history.js";
 
 const VERSION = chrome.runtime.getManifest().version;
 
-/** A run event: kept for log.txt, and forwarded to Telegram when that is set up. */
+/** A run event, for Telegram when that is set up. Not awaited: it must not hold up the run. */
 function noteEvent(message) {
-  tgEvent(message);                         // not awaited: Telegram must not hold up the run
-  return results.noteEvent(message);
+  tgEvent(message);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -86,28 +82,18 @@ async function rules() {
 
 /**
  * The popup's filters: minimum years, and three groups of checks -- tech stack,
- * background, degrees -- plus grouping, the name screen prefilter.js runs on search
- * cards. `all` holds each group's AND box: off, any one ticked check in the group is
- * enough. Read for every lead, so a change in the popup applies from the next profile
- * on (grouping: from the next search page).
- *
- * Grouping "1" starts ticked: it is the name screen every run had before the box
- * existed, so a saved setting from then keeps it.
- *
- * card_title and name_screen switch the two card checks off entirely: off, a card goes
- * on to its lead page without that check. Both start on, as every run had them.
+ * background, degrees. `all` holds each group's AND box: off, any one ticked check in the
+ * group is enough. Read for every lead, so a change in the popup applies from the next
+ * profile on.
  */
 const DEFAULT_FILTERS = {
-  card_title: true,
-  name_screen: true,
   min_years: 10,
   stacks: { ai: false, fullstack: false, data: false },
   speaking: false,
   big_company: false,
   big_university: false,
   degrees: { bs: false, ms: false, phd: false, mba: false },
-  grouping: { 1: true, 2: false, 3: false },
-  all: { stacks: false, background: false, degrees: false, grouping: false },
+  all: { stacks: false, background: false, degrees: false },
 };
 
 async function filters() {
@@ -121,7 +107,6 @@ async function filters() {
     ...DEFAULT_FILTERS, ...s,
     stacks: { ...DEFAULT_FILTERS.stacks, ...(s.stacks || {}) },
     degrees: { ...DEFAULT_FILTERS.degrees, ...ticked },
-    grouping: { ...DEFAULT_FILTERS.grouping, ...(s.grouping || {}) },
     all: { ...DEFAULT_FILTERS.all, ...(s.all || {}) },
   };
 }
@@ -503,25 +488,19 @@ async function finish() {
   // Leads still short of a full batch go out now, before the end-of-run report.
   if (s.running) await flushLeadBatch(s.stopReason ? "run stopped" : "run finished");
   if (s.running && run.captureComplete && !run.pending.length) {
-    const sent = await relay.sentUrls();
-    const onServer = run.qualified.filter((q) => sent.has(q.url)).length;
     const c = run.counts;
     const r = await notifyTelegram(finishedMessage({
       captured: c.captured, enriched: c.enriched,
-      leads: run.qualified.length, sent: onServer,
+      leads: run.qualified.length, sent: await leadsSent(),
     }), "HTML");
-    if (!r.ok && !r.skipped) {
-      telegramNote = `. Telegram notification failed: ${r.error}`;
-      // Kept out of Telegram: telling Telegram that Telegram failed only fails again.
-      results.noteEvent(`Telegram notification failed: ${r.error}`);
-    }
+    if (!r.ok && !r.skipped) telegramNote = `. Telegram notification failed: ${r.error}`;
   }
   await results.finishRun(s.stopReason || "finished");
   await setState({ running: false, paused: false, current: null, currentName: null,
                    nextAt: 0 });
   await closeEnrichTab();
   const why = s.stopReason ? `${s.stopReason} - ` : "";
-  await bumpStat(`${why}${results.summarize(run)}. Send to server, or Download the .txt` +
+  await bumpStat(`${why}${results.summarize(run)}` +
                  telegramNote);
 }
 
@@ -531,32 +510,6 @@ async function runCapture(cfg, tab) {
   const c = cfg.capture;
   const between = c.between_ms;
   const maxPages = c.max_pages;
-  const q = await rules();
-
-  // The card screen. Returns the rejecting verdict -- not merely true -- so the
-  // decision log can say which rule turned this person away rather than only that
-  // something did.
-  //
-  // The rules go first and the operator's own filter second, so prefilter.js only ever
-  // sees cards the persona did not already decide -- and a slow or throwing filter
-  // cannot cost anything on a card that was never going to be enriched.
-  let filterError = null;
-  // The name lists the filter reads. If they cannot be loaded the filter throws, which
-  // enriches everyone and says so, rather than turning everyone away.
-  try { await loadGroups(); } catch (e) { filterError = `prefilter.js: ${e.message || e}`; }
-  // The popup's card checks and Grouping boxes, read again before each page.
-  let cardChecks = { title: true, names: true };
-  let grouping = {};
-  const screen = (lead) => {
-    const byRules = cardChecks.title ? screenCard(lead, q) : null;
-    if (byRules) return byRules;
-    if (!cardChecks.names) return false;
-    const { enrich, error } = safeShouldEnrich(lead, grouping);
-    if (error && !filterError) filterError = `prefilter.js threw: ${error}`;
-    if (enrich) return false;
-    return { reasons: ["Excluded by prefilter.js"],
-             disqualifiers: ["prefilter"] };
-  };
 
   let captured = 0;
   let unreadable = 0;
@@ -590,17 +543,7 @@ async function runCapture(cfg, tab) {
     }
 
     unreadable = 0;
-    // The card's tenure line is parsed here so the lead carries months rather than
-    // prose; nothing downstream should have to read "4 years 2 months in role".
-    const leads = res.leads.map((lead) => {
-      const t = parseTenure(lead.tenure_text);
-      return { ...lead, tenure_months: t.role, company_tenure_months: t.company };
-    });
-
-    const f = await filters();
-    cardChecks = { title: f.card_title !== false, names: f.name_screen !== false };
-    grouping = { ...f.grouping, all: f.all.grouping };
-    const added = await results.addCaptured(leads, screen);
+    const added = await results.addCaptured(res.leads);
     captured += added.added;
 
     // A page of nobody new, twice running, is the search not moving: the same page read
@@ -613,12 +556,6 @@ async function runCapture(cfg, tab) {
     }
 
     const st = await state();
-    // Said once per run, not once per lead: a filter that throws throws for everyone,
-    // and the message would otherwise replace every other thing the popup has to say.
-    if (filterError) {
-      await setState({ stats: { ...st.stats, lastError: filterError } });
-      filterError = null;
-    }
     // A page that yields fewer than it said it held means the list did not finish
     // mounting. Surface it rather than silently banking 19 of 25.
     const thin = res.short
@@ -792,36 +729,26 @@ async function runEnrich(cfg, limit = 0) {
 
       // The verdict is decided here, from the card fields plus whatever the lead page
       // added: keywords first, then the AI for what passed them (decide, below).
-      let verdict = null, reason = "";
+      let verdict = null;
       if (data.ok) {
-        const decided = await decide({ ...lead, ...data }, q, await filters());
-        verdict = verdictOf(decided);
-        reason = decided.reasons[0] || "";
+        verdict = verdictOf(await decide({ ...lead, ...data }, q, await filters()));
       }
-      // Where a YES goes depends on whether sending is on:
-      //   on  -- to the server, no history check;
-      //   off -- checked against the history by URL: a lead found before is left out,
-      //          a new one goes to the download list and waits in the outbox for the
-      //          server. The history records it either way.
-      let found = null, auto = false, duplicateOf = null, seenBefore = null;
+      // A YES is checked against the history by URL. Someone new goes to the download
+      // list and to Telegram, and counts towards the limit; someone found before is left
+      // out of all three. The history records it either way.
+      let found = null, seenBefore = null;
       if (verdict === "YES") {
         found = { url: results.urlFor({ ...lead, ...data }),
                   name: data.full_name || lead.full_name || null,
                   title: data.title || lead.title || null };
-        auto = await relay.isAuto();
         seenBefore = await history.historyEntry(found.url);
-        if (!auto) duplicateOf = seenBefore;
       }
-      const note = duplicateOf
-        ? ` (duplicate: first found ${history.stamp(duplicateOf.first)}, not added to the download)`
-        : "";
-      await results.recordResult(lead, data, verdict, reason + note);
+      await results.recordResult(lead, data, verdict);
       if (found) {
         await history.recordLead(found);
-        // Telegram's lead messages carry new people only, whether or not sending is on,
-        // and only new people count towards the limit.
         if (!seenBefore) {
-          queueLead(found);                     // not awaited, like the relay send
+          await history.addToDownload(found);
+          queueLead(found);                     // not awaited: sending must not hold up the run
           const reached = await countLead();
           if (reached) {
             await pause(true, { event: `limit of ${reached} new leads reached - set a new ` +
@@ -829,13 +756,6 @@ async function runEnrich(cfg, limit = 0) {
           } else if ((await state()).paused) {
             flushLeadBatch("paused");           // read while the pause was pressed
           }
-        }
-        if (auto) {
-          await relay.addToOutbox(found);
-          flushLeads();                         // not awaited: sending must not hold up the run
-        } else if (!duplicateOf) {
-          await history.addToDownload(found);
-          await relay.addToOutbox(found);       // sent once sending is switched on
         }
       }
 
@@ -858,8 +778,7 @@ async function runEnrich(cfg, limit = 0) {
       // The list is the point: once it is long enough, opening more profiles buys
       // nothing and costs the same exposure as the ones that did.
       if (c.yes_cap && counts.yes >= c.yes_cap) {
-        return stop(`target reached - ${counts.yes} qualified. Send to server, ` +
-                    `or Download the .txt`);
+        return stop(`target reached - ${counts.yes} qualified`);
       }
       if (c.session_cap && counts.enriched >= c.session_cap) {
         return stop(`session limit reached (${c.session_cap}) - press Start again ` +
@@ -914,76 +833,6 @@ async function decide(profile, q, f) {
   return { ...fallback,
            reasons: [`Keywords (no ${name} key worked): ${fallback.reasons[0] || ""}`] };
 }
-
-// --- sending to the relay ---------------------------------------------------------
-
-let flushing = false;
-let flushAgain = false;
-
-/**
- * Send everything in the outbox, one message each, oldest first -- leads from this run
- * and any earlier one that were held back. Does nothing unless sending is on.
- *
- * Called when a lead qualifies, when sending is switched on, when the server allocates
- * a channel, and every few minutes while anything is waiting, so a lead held back by a
- * failure goes out once the failure has passed.
- *
- * One pass at a time: a call mid-pass asks for another pass rather than starting a
- * second sender that would race this one for the same people. A refusal retrying
- * cannot fix -- no channel, no registration -- turns sending off and says why; anything
- * else leaves the lead queued for the next pass.
- */
-async function flushLeads() {
-  if (flushing) { flushAgain = true; return; }
-  flushing = true;
-  try {
-    do {
-      flushAgain = false;
-      if (!(await relay.isAuto())) return;
-      const [queued, sent] = await Promise.all([relay.outbox(), relay.sentUrls()]);
-      for (const lead of queued) {
-        if (sent.has(lead.url)) { await relay.removeFromOutbox(lead.url); continue; }
-        if (!(await relay.isAuto())) return;    // Stop sending, pressed mid-pass
-        const r = await relay.sendLead(lead);
-        if (r.ok) {
-          await relay.markSent(lead.url);
-          await relay.removeFromOutbox(lead.url);
-          await history.markSentInHistory(lead.url);
-          if (r.note) {
-            noteEvent(r.note);
-            await relay.noteError(r.note);     // shown in the popup until a lead really posts
-          }
-          continue;
-        }
-        if (r.warning) await relay.setAuto(false);
-        await relay.noteError(r.error);
-        // Once an hour at most: the outbox retries every five minutes while this lasts.
-        tgEvent(`${r.warning ? "Sending to the server switched off" : "Sending to the server failed, will retry"}: ${r.error}`,
-                { dedupeMs: 60 * 60 * 1000 });
-        return;
-      }
-    } while (flushAgain);
-  } finally {
-    flushing = false;
-  }
-}
-
-// Retry what a failure held back. Every five minutes while sending is on and something
-// is waiting; a quiet check otherwise.
-const RETRY_ALARM = "outbox-retry";
-chrome.alarms.create(RETRY_ALARM, { periodInMinutes: 5 });
-chrome.alarms.onAlarm.addListener(async (a) => {
-  if (a.name !== RETRY_ALARM) return;
-  if ((await relay.isAuto()) && (await relay.outbox()).length) flushLeads();
-});
-
-// Sending switched on, or a channel allocated while it was on: send what is waiting.
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local" || !changes.relay) return;
-  const was = changes.relay.oldValue || {};
-  const now = changes.relay.newValue || {};
-  if (now.auto && now.channel && !(was.auto && was.channel)) flushLeads();
-});
 
 // --- Telegram commands ------------------------------------------------------------
 
@@ -1087,11 +936,8 @@ async function statusText() {
   }
   lines.push(`Captured ${c.captured || 0} · waiting ${s.pending || 0} · enriched ` +
              `${c.enriched || 0} · failed ${c.failed || 0}`);
-  lines.push(`YES ${c.yes || 0} · NO ${c.no || 0} · skipped on card ${c.skipped || 0}`);
+  lines.push(`YES ${c.yes || 0} · NO ${c.no || 0}`);
   lines.push(`Leads: ${s.leads.sent} sent · ${s.leads.notSent} found, not sent · ${limitText(s.leads)}`);
-  const r = s.relay || {};
-  lines.push(`Server: ${r.auto ? "sending" : "not sending"}, ${r.sent || 0}/${s.qualified || 0} sent` +
-             (r.unsent ? `, ${r.unsent} waiting` : ""));
   const a = await ai.getAi();
   lines.push(`AI check: ${a.on ? `on (${esc(ai.activeModel(a))}) - ${esc(await ai.aiSummary(a))}` : "off"}`);
   const why = s.stopReason || (s.stats && s.stats.lastError);
@@ -1169,20 +1015,15 @@ async function clearRun() {
 // --- what the popup asks for --------------------------------------------------
 
 async function snapshot() {
-  const [s, run, r, sent, queued, toDownload] = await Promise.all([
-    state(), results.getRun(), relay.getRelay(), relay.sentUrls(), relay.outbox(),
-    history.downloadList()]);
+  const [s, run, toDownload] = await Promise.all([
+    state(), results.getRun(), history.downloadList()]);
   return {
     ...s,
-    relay: { status: r.status, fingerprint: r.fingerprint, channel: r.channel, error: r.error,
-             auto: !!r.auto, sent: run.qualified.filter((q) => sent.has(q.url)).length,
-             unsent: queued.length, downloads: toDownload.length },
+    downloads: toDownload.length,
     version: VERSION,
     counts: run.counts,
     pending: run.pending.length,
     qualified: run.qualified.length,
-    decided: run.log.length,
-    events: (await results.runEvents()).length,
     finishedAt: run.finishedAt,
     summary: results.summarize(run),
     leads: await leadProgress(await leadsSent()),
@@ -1210,24 +1051,24 @@ async function saveLimit(raw) {
   await setLimit(limit);
 }
 
-// Pick up a registration that was waiting for approval when this worker last died, and
-// any leads that qualified while sending could not keep up.
-relay.resumeRelay();
-results.getRun().then(async (run) => {
-  await relay.seedOutbox(run.qualified);
-  await history.seedHistory([...run.qualified, ...(await relay.outbox())],
-                            await relay.sentUrls());
-}).then(flushLeads);
+// Versions up to 2.8.0 could send leads to a relay server. Move whatever was still queued
+// for it to the download list, and drop its stored settings, id and alarms.
+(async () => {
+  await history.seedHistory((await results.getRun()).qualified);
+  await history.adoptRelayLeads();
+  // Mid-run, the run's own next save drops its log.
+  if (!(await state()).running) await results.dropOldLogs();
+  for (const a of ["relay-check", "relay-heartbeat", "outbox-retry"]) await chrome.alarms.clear(a);
+})();
 
 async function settingsReply() {
-  return { name: await relay.getName(), telegram: await getTelegram(),
+  return { name: await getName(), telegram: await getTelegram(),
            telegramStatus: await telegramStatus(), poll: await pollStatus(),
            pollNote: await pollNote() };
 }
 
 const MESSAGES = new Set(["STATE", "START", "STOP", "PAUSE", "RESUME", "CLEAR",
-                          "AUTO_ON", "AUTO_OFF", "REGISTER", "RELAY_RESET", "DOWNLOAD", "LOG_TEXT", "WAKE",
-                          "HISTORY_TEXT",
+                          "DOWNLOAD", "HISTORY_TEXT", "WAKE",
                           "GET_FILTERS", "SET_FILTERS",
                           "GET_SETTINGS", "SET_SETTINGS", "TEST_TELEGRAM",
                           "GET_AI", "SET_AI", "AI_CHECK", "SET_LIMIT",
@@ -1257,13 +1098,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ...(await snapshot()), startError: r.ok ? null : r.error });
     } else if (msg.type === "CLEAR") {
       sendResponse(await clearRun());
-    } else if (msg.type === "AUTO_ON" || msg.type === "AUTO_OFF") {
-      const r = await relay.setAuto(msg.type === "AUTO_ON");
-      if (r.ok) {
-        await relay.noteError(null);
-        if (r.auto) flushLeads();           // whoever qualified before it was switched on
-      }
-      sendResponse(r);
     } else if (msg.type === "DOWNLOAD") {
       // What is new since the last download; saving it starts the next list afresh.
       const list = await history.downloadList();
@@ -1272,8 +1106,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse(r);
     } else if (msg.type === "HISTORY_TEXT") {
       sendResponse(await history.historyText());
-    } else if (msg.type === "LOG_TEXT") {
-      sendResponse(await results.logText());
     } else if (msg.type === "GET_FILTERS") {
       sendResponse(await filters());
     } else if (msg.type === "SET_FILTERS") {
@@ -1282,11 +1114,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     } else if (msg.type === "GET_SETTINGS") {
       sendResponse(await settingsReply());
     } else if (msg.type === "SET_SETTINGS") {
-      if (msg.name !== undefined) await relay.setName(msg.name);
+      if (msg.name !== undefined) await setName(msg.name);
       if (msg.telegram) await setTelegram(msg.telegram);
       sendResponse(await settingsReply());
     } else if (msg.type === "TEST_TELEGRAM") {
-      sendResponse(await notifyTelegram(`${await relay.getName()}: test message - ` +
+      sendResponse(await notifyTelegram(`${await getName()}: test message - ` +
                                         "notifications reach this chat."));
     } else if (msg.type === "GET_AI" || msg.type === "SET_AI") {
       const a = msg.type === "SET_AI" ? await ai.setAi(msg.ai || {}) : await ai.getAi();
@@ -1294,10 +1126,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     } else if (msg.type === "AI_CHECK") {
       const r = await ai.checkKeys();
       sendResponse({ ...r, ai: { ...r.ai, summary: await ai.aiSummary(r.ai) } });
-    } else if (msg.type === "REGISTER") {
-      sendResponse(await relay.register());
-    } else if (msg.type === "RELAY_RESET") {
-      sendResponse(await relay.resetRelay());
     } else if (msg.type === "PROGRESS") {
       // From a content script, mid-read, while this worker is blocked awaiting its
       // reply. Only honoured during a live run: a stale tab reporting after a stop

@@ -1,9 +1,8 @@
 /**
- * The popup: set the filters, start a run, watch it, take the file or switch sending
- * to the relay on and off.
+ * The popup: set the filters, start a run, watch it, take the file.
  *
  * Everything it shows comes from the service worker over chrome.runtime messaging --
- * the popup makes no network call itself; the relay is the worker's to talk to. The
+ * the popup makes no network call itself; Telegram is the worker's to talk to. The
  * polling below is a message to a worker in the same browser, which is why it can
  * afford to be frequent while a run is going.
  */
@@ -38,10 +37,7 @@ try {
 let running = false;
 let paused = false;
 let qualified = 0;
-let decided = 0;
-let autoOn = false;
 let sleeping = false;
-let relayWarned = false;
 
 let last = null;          // the most recent state, for the local ticker
 
@@ -93,7 +89,6 @@ async function refresh() {
   running = !!s.running;
   paused = !!s.paused;
   qualified = s.qualified || 0;
-  decided = s.decided || 0;
 
   last = s;
   $("runDot").className = "dot" + (running ? (paused ? "" : " on") : "");
@@ -105,11 +100,12 @@ async function refresh() {
   const c = s.counts || {};
   $("captured").textContent = c.captured ?? "–";
   $("waiting").textContent = s.pending ?? "–";
-  $("enriched").textContent = c.enriched ?? "–";
-  $("failed").textContent = c.failed ?? "–";
   $("yes").textContent = c.yes ?? "–";
-  $("no").textContent = c.no ?? "–";
-  $("skipped").textContent = c.skipped ?? "–";
+  // The rest of the numbers, once there are any.
+  $("detail").textContent = c.captured
+    ? [`${c.enriched} read`, `${c.no} rejected`, c.failed && `${c.failed} failed`]
+        .filter(Boolean).join(" · ")
+    : "";
   showLeads(s.leads);
 
   // Three states, two buttons: Start alone, or Pause/Resume beside Stop.
@@ -119,25 +115,10 @@ async function refresh() {
   $("runBtn").className = !running || sleeping ? "" : (paused ? "" : "pause");
   $("stopBtn").hidden = !running;
 
-  // Enabled by run events alone too: a run that stopped before deciding anyone is the
-  // one whose reason is most worth reading.
-  $("logBtn").disabled = decided === 0 && !s.events;
-  $("logBtn").textContent = decided ? `log.txt (${decided})` : "log.txt";
-
   // New since the last download, without repeats of anyone in the history.
-  const fresh = (s.relay && s.relay.downloads) || 0;
+  const fresh = s.downloads || 0;
   $("dlBtn").disabled = fresh === 0;
-  $("dlBtn").textContent = fresh ? `Download .txt (${fresh})` : "Download .txt";
-
-  // A switch, not a one-off: on, every lead is sent the moment it qualifies. Always
-  // enabled -- pressing it without a channel is how the warning gets shown.
-  const rl = s.relay || {};
-  autoOn = !!rl.auto;
-  const tally = qualified ? ` (${rl.sent || 0}/${qualified})` : "";
-  $("sendBtn").textContent = (autoOn ? "Stop sending" : "Send to server") + tally;
-  $("sendBtn").className = autoOn ? "stop" : "ghost";
-
-  showRelay(rl);
+  $("dlBtn").textContent = fresh ? `Download links (${fresh})` : "Download links";
 
   $("ver").textContent = "v" + (s.version || chrome.runtime.getManifest().version);
   if (s.stats && s.stats.lastError) $("err").textContent = cap(s.stats.lastError);
@@ -146,8 +127,8 @@ async function refresh() {
 function showLeads(l) {
   if (!l) return;
   $("leadsSent").textContent = l.sent;
-  $("leadsWaiting").textContent = l.notSent;
-  $("leadsLeft").textContent = l.left;
+  // Only a real limit has a number left; the box already shows "none" and "not set".
+  $("leadsLeft").textContent = l.limit > 0 ? `· ${l.left} left` : "";
   if (document.activeElement !== $("leadLimit")) $("leadLimit").value = l.limit ?? "";
 }
 
@@ -164,10 +145,7 @@ $("runBtn").addEventListener("click", async () => {
   const r = await chrome.runtime.sendMessage({ type });
   if (r && r.startError) {
     $("err").textContent = cap(r.startError);
-    if (r.leads && r.leads.limit === null) {
-      document.querySelector('details[data-section="telegram"]').open = true;
-      $("leadLimit").focus();
-    }
+    if (r.leads && r.leads.limit === null) $("leadLimit").focus();
   }
   setTimeout(refresh, 300);
 });
@@ -179,31 +157,6 @@ $("stopBtn").addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "STOP" }).then(() => setTimeout(refresh, 300));
 });
 
-/** The relay row: where registration stands, and the channel once there is one. */
-function showRelay(r) {
-  const st = r.status || "none";
-  $("relayDot").className = "dot" + (st === "approved" ? (r.channel ? " on" : " wait")
-                                   : st === "pending" ? " wait"
-                                   : st === "rejected" ? " bad" : "");
-  $("relayState").textContent =
-      st === "approved" ? (r.channel ? `Channel: ${r.channel}` : "Registered - no channel yet")
-    : st === "pending"  ? "Waiting for approval" + (r.fingerprint ? ` · ${r.fingerprint}` : "")
-    : st === "rejected" ? "Refused by the server"
-    : "Not registered";
-  $("relayState").title = $("relayState").textContent;
-  // Why sending stopped, or why the last lead did not go -- and cleared once it is no
-  // longer true, without wiping a warning that came from a click.
-  if (r.error) { warn(cap(r.error)); relayWarned = true; }
-  else if (relayWarned) { warn(""); relayWarned = false; }
-  $("regBtn").hidden = st === "approved";
-  $("regBtn").disabled = st === "pending";
-  $("regBtn").textContent = st === "pending" ? "Request sent" : "Register";
-  $("relayResetBtn").hidden = st === "none";
-  // The server has the name it registered with; editing it now would change nothing there.
-  $("nameIn").disabled = st !== "none" && st !== "rejected";
-  $("nameIn").title = $("nameIn").disabled ? "Forget the registration to change the name" : "";
-}
-
 $("dlBtn").addEventListener("click", async () => {
   $("err").textContent = "";
   const r = await chrome.runtime.sendMessage({ type: "DOWNLOAD" });
@@ -212,27 +165,8 @@ $("dlBtn").addEventListener("click", async () => {
     : cap((r && r.error) || "Download failed");
 });
 
-// Saved from here, not by the worker: the popup can make a Blob URL, which has no size
-// limit worth worrying about, where the worker could only use a data: URL.
-$("logBtn").addEventListener("click", async () => {
-  $("err").textContent = "";
-  const r = await chrome.runtime.sendMessage({ type: "LOG_TEXT" });
-  if (!r || !r.ok) {
-    $("err").textContent = cap((r && r.error) || "Could not read the log");
-    return;
-  }
-  const url = URL.createObjectURL(new Blob([r.text], { type: "text/plain" }));
-  try {
-    await chrome.downloads.download({ url, filename: "log.txt", saveAs: false });
-    $("err").textContent = `Saved log.txt — ${r.count} profile(s).`;
-  } catch (e) {
-    $("err").textContent = cap(String((e && e.message) || e));
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  }
-});
-
-// history.txt is saved from here, like the log: it only grows.
+// Saved from here, not by the worker: the history only grows, and the popup can make a
+// Blob URL, which has no size limit worth worrying about.
 $("histBtn").addEventListener("click", async () => {
   $("err").textContent = "";
   const r = await chrome.runtime.sendMessage({ type: "HISTORY_TEXT" });
@@ -258,36 +192,23 @@ const BOXES = {
   fBS: ["degrees", "bs"], fMS: ["degrees", "ms"], fPhD: ["degrees", "phd"],
   fMBA: ["degrees", "mba"],
   fSpeak: ["speaking"], fCompany: ["big_company"], fUni: ["big_university"],
-  fCardTitle: ["card_title"], fNameScreen: ["name_screen"],
-  fG1: ["grouping", "1"], fG2: ["grouping", "2"], fG3: ["grouping", "3"],
   aStack: ["all", "stacks"], aBack: ["all", "background"], aDeg: ["all", "degrees"],
-  aGroup: ["all", "grouping"],
 };
-
-// Beside each group's AND box: how the ticked boxes in it combine.
-const MODES = { aStack: "mStack", aBack: "mBack", aDeg: "mDeg", aGroup: "mGroup" };
-
-function showModes() {
-  for (const [box, span] of Object.entries(MODES)) {
-    $(span).textContent = $(box).checked ? "(all ticked)" : "(any ticked)";
-  }
-}
 
 function showFilters(f) {
   $("fYears").value = f.min_years;
   for (const [id, path] of Object.entries(BOXES)) {
     $(id).checked = !!(path.length === 2 ? f[path[0]][path[1]] : f[path[0]]);
   }
-  showModes();
-  // The summary: the years, and how many boxes are ticked besides the card checks.
+  // The summary: the years, and how many boxes are ticked.
   const ticked = Object.entries(BOXES).filter(([id, p]) =>
-    $(id).checked && !["all", "grouping", "card_title", "name_screen"].includes(p[0])).length;
+    $(id).checked && p[0] !== "all").length;
   badge("filtersBadge", `${f.min_years}+ yrs` + (ticked ? ` · ${ticked} ticked` : ""));
 }
 
 function readFilters() {
   const f = { min_years: Math.max(0, Number($("fYears").value) || 0),
-              stacks: {}, degrees: {}, grouping: {}, all: {} };
+              stacks: {}, degrees: {}, all: {} };
   for (const [id, path] of Object.entries(BOXES)) {
     if (path.length === 2) f[path[0]][path[1]] = $(id).checked;
     else f[path[0]] = $(id).checked;
@@ -296,7 +217,6 @@ function readFilters() {
 }
 
 async function saveFilters() {
-  showModes();
   const f = await chrome.runtime.sendMessage({ type: "SET_FILTERS", filters: readFilters() });
   if (f) showFilters(f);
 }
@@ -315,6 +235,7 @@ const ANTHROPIC_FALLBACK_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "cla
 
 function showAi(a) {
   $("aiOn").checked = !!a.on;
+  $("aiSettings").hidden = !a.on;
   const isAnthropic = a.provider === "anthropic";
   $("aiProvider").value = isAnthropic ? "anthropic" : "gemini";
 
@@ -417,7 +338,7 @@ function showTgStatus(st) {
   if (!t.token || !t.chatId) badge("tgBadge", "Not set up");
   else if ((ts && !ts.ok && ts.error) || (t.commands && p && !p.ok)) badge("tgBadge", "Problem", "wait");
   else {
-    const on = [t.events && "events", t.batch && `leads/${t.batch}`, t.commands && "commands"]
+    const on = [t.events && "updates", t.batch && `links/${t.batch}`, t.commands && "commands"]
       .filter(Boolean);
     badge("tgBadge", on.length ? on.join(" · ") : "On", "on");
   }
@@ -478,39 +399,6 @@ $("accessBtn").addEventListener("click", () => {
 
 showAccess();
 
-function warn(text) {
-  $("warn").textContent = text || "";
-  $("warn").hidden = !text;
-}
-
-$("sendBtn").addEventListener("click", async () => {
-  $("err").textContent = "";
-  warn("");
-  $("sendBtn").disabled = true;
-  const r = await chrome.runtime.sendMessage({ type: autoOn ? "AUTO_OFF" : "AUTO_ON" });
-  $("sendBtn").disabled = false;
-  if (r && !r.ok) warn(cap(r.error || "Could not start sending"));
-  refresh();
-});
-
-$("regBtn").addEventListener("click", async () => {
-  warn("");
-  $("err").textContent = "";
-  $("regBtn").disabled = true;
-  await chrome.runtime.sendMessage({ type: "SET_SETTINGS", name: $("nameIn").value });
-  const r = await chrome.runtime.sendMessage({ type: "REGISTER" });
-  $("err").textContent = r && r.ok
-    ? "Registration requested - approve it in the relay console."
-    : cap((r && r.error) || "Registration failed");
-  refresh();
-});
-
-$("relayResetBtn").addEventListener("click", async () => {
-  warn("");
-  await chrome.runtime.sendMessage({ type: "RELAY_RESET" });
-  refresh();
-});
-
 // Two presses rather than a dialog: a popup cannot show window.confirm without closing
 // itself. Nothing is kept between runs anyway, so what this loses is the current
 // result set -- which is worth one confirmation if the file has not been taken yet.
@@ -554,9 +442,7 @@ setInterval(() => {
   // waking the service worker to be told so.
   let tick = null;
   const pace = () => {
-    const waiting = last && last.relay && (last.relay.status === "pending" ||
-                    (last.relay.status === "approved" && !last.relay.channel));
-    const want = running ? 2000 : (waiting ? 3000 : 15000);   // paused counts as running: Resume should feel instant
+    const want = running ? 2000 : 15000;   // paused counts as running: Resume should feel instant
     if (tick && tick.ms === want) return;
     if (tick) clearInterval(tick.id);
     tick = { ms: want, id: setInterval(() => { refresh().then(pace); }, want) };

@@ -30,7 +30,7 @@ const ANTHROPIC_MAX_TOKENS = 2048;
 
 const KEY = "ai";
 const HEALTH = "aiHealth";          // storage.session: { <key id>: { until, bad, error } }
-// Under MV3's ~30s idle limit, like the relay's long poll.
+// Under MV3's ~30s idle limit.
 const TIMEOUT_MS = 25000;
 const REST_RATE_MS = 60000;         // rate limited or out of quota, when no delay is given
 const REST_SERVER_MS = 30000;       // timeout, network or a 5xx

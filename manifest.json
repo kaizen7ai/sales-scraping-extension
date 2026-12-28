@@ -2,21 +2,19 @@
   "manifest_version": 3,
   "name": "LinkedIn Harvester",
   "version": "2.8.0",
-  "description": "Captures Sales Navigator search results and reads lead pages in your logged-in browser, scores them against your persona locally, and sends the qualified URLs to the relay server.",
+  "description": "Captures Sales Navigator search results and reads lead pages in your logged-in browser, scores them against your persona locally, and sends the qualified URLs to your Telegram chat.",
   "permissions": [
     "tabs",
     "storage",
     "scripting",
     "downloads",
     "unlimitedStorage",
-    "notifications",
     "alarms",
     "clipboardRead",
     "clipboardWrite"
   ],
   "host_permissions": [
     "https://www.linkedin.com/*",
-    "https://relay-production-7643.up.railway.app/*",
     "https://api.telegram.org/*",
     "https://generativelanguage.googleapis.com/*",
     "https://api.anthropic.com/*"

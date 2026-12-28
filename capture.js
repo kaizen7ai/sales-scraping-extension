@@ -60,7 +60,7 @@ function leadIdFrom(card) {
 function readCard(card) {
   const lead = leadIdFrom(card);
   if (!lead) return null;
-  // The name, plus the three fields the scorer reads. The card also carries a
+  // What identifies the lead, and their job. The card also carries a
   // headshot and a location; neither is read, because the verdict does not use them
   // and a face is the most identifying thing on the card.
   return {
@@ -70,10 +70,6 @@ function readCard(card) {
     title: textOf(card, "title"),          // NOT "job-title" -- that is the tenure line
     company: textOf(card, "company-name"),
     headline: textOf(card, "person-blurb"),
-    // "1 year 1 month in role 1 year 1 month in company". Confusingly filed under
-    // job-title on a search card -- see the note above readCard. Sent raw and parsed
-    // by tenure.js, where the parser is tested.
-    tenure_text: textOf(card, "job-title"),
   };
 }
 

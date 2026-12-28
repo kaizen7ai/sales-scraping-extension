@@ -1,15 +1,9 @@
 /**
  * The persona: every term list the qualification reads.
  *
- * Two stages read it:
- *
- *   CARD   the search result's title, and only that. A title naming a software role
- *          goes on to the lead page; a title naming something else is rejected; no
- *          title at all goes on too, since the lead page may have one.
- *
- *   LEAD   the full profile, against the filters chosen in the popup (filters.js):
- *          years of experience, tech-stack packs, and the "favourite" checks -- plus
- *          the fixed exclusion of cybersecurity backgrounds.
+ * Read against the full profile, with the filters chosen in the popup: a software role,
+ * years of experience, tech-stack packs, background and degrees -- plus the fixed
+ * exclusion of cybersecurity backgrounds.
  *
  * Every term is matched as a whole word, case-insensitively; a space matches any run
  * of whitespace. Widening a list here widens the search -- nothing else does.
@@ -21,9 +15,8 @@ export const DEFAULT_RULES = {
    * field that is not software ("Civil Engineer", "Interior Architect").
    *
    * `role_terms` stand on their own. `role_terms_need_software` are too broad on their
-   * own -- most consultants and project managers are not in software. On the search
-   * card they pass regardless, since a title is too short to tell; on the lead page
-   * they need software beside them: a `software_context` word in the title, or a
+   * own -- most consultants and project managers are not in software. They
+   * need software beside them: a `software_context` word in the title, or a
    * `software_profile_terms` (or tech-stack) term anywhere in the profile.
    */
   role_terms: [
