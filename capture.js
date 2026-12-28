@@ -60,9 +60,12 @@ function leadIdFrom(card) {
 function readCard(card) {
   const lead = leadIdFrom(card);
   if (!lead) return null;
-  // What identifies the lead, and their job. The card also carries a
-  // headshot and a location; neither is read, because the verdict does not use them
-  // and a face is the most identifying thing on the card.
+  // What identifies the lead, their job, and their location, which the lead page does
+  // not show. The headshot is not read: the verdict does not use it, and a face is the
+  // most identifying thing on the card.
+  //
+  // The location selector is unverified. If it misses, location is null, and ai.js does
+  // not hold that against anyone.
   return {
     lead_id: lead.id,
     lead_url: lead.url,
@@ -70,6 +73,7 @@ function readCard(card) {
     title: textOf(card, "title"),          // NOT "job-title" -- that is the tenure line
     company: textOf(card, "company-name"),
     headline: textOf(card, "person-blurb"),
+    location: textOf(card, "location"),
   };
 }
 

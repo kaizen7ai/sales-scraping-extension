@@ -125,7 +125,7 @@ function linesOf(el) {
  * Open what the page folds away, so what is read is the text and not its first lines.
  *
  * At most ten clicks a profile: every click is activity on the client's account. The
- * About section's controls go first, then the experience section's, then the rest --
+ * About section's controls go first, then experience's, then certifications', then the rest --
  * so if the limit binds, it is the least useful sections that stay folded. A few
  * passes, because "Show all N positions" can reveal more folded descriptions.
  *
@@ -153,13 +153,15 @@ async function expandHidden(maxClicks = 10) {
     });
     if (!folds.length) break;
 
-    // About first, experience second, anything else after.
+    // About first, experience second, certifications third, anything else after.
     const about = sectionUnder(/^about\b/i);
     const blurb = document.querySelector('[data-anonymize="person-blurb"]');
     const experience = sectionUnder(/^experience\b/i) || sectionUnder(/experience/i);
+    const certs = sectionUnder(/licen[sc]es?\b|certificat/i);
     const rank = (b) => ((about && about.contains(b)) ||
                          (blurb && blurb.closest("section") === b.closest("section"))) ? 0
-                      : (experience && experience.contains(b)) ? 1 : 2;
+                      : (experience && experience.contains(b)) ? 1
+                      : (certs && certs.contains(b)) ? 2 : 3;
     folds.sort((a, b) => rank(a) - rank(b));
 
     for (const b of folds) {
@@ -367,6 +369,23 @@ function aboutText() {
 /** Languages as listed, first line of each entry ("English" from "English\nNative"). */
 function languages() {
   return entriesOf(sectionUnder(/^languages?\b/i), 20).map((lines) => lines[0].slice(0, 60));
+}
+
+/**
+ * Licences and certifications: the name, who issued it, and the rest of the entry. Null
+ * when the page has no such section, which is not the same as an empty one.
+ */
+function certifications() {
+  const scope = sectionUnder(/licen[sc]es?\b|certificat/i);
+  if (!scope) return null;
+  const entries = entriesOf(scope, 20).map((lines) => ({
+    name: lines[0].slice(0, 160),
+    issuer: (lines[1] || "").slice(0, 120) || null,
+    detail: lines.slice(2).join(" ").slice(0, 200) || null,
+  }));
+  // A section that is not a list: its text as one entry rather than nothing.
+  const text = linesOf(scope).slice(1).join(" · ").slice(0, 1500);
+  return entries.length ? entries : text ? [{ name: text, issuer: null, detail: null }] : [];
 }
 
 function skillsText() {
@@ -603,6 +622,7 @@ async function extract() {
     volunteering: vol.entries,
     volunteering_text: vol.text,
     languages: languages(),
+    certifications: certifications(),
     skills_text: skillsText(),
     error: null,
   };

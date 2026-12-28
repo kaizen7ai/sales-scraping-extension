@@ -1,5 +1,5 @@
 /**
- * The popup: set the filters, start a run, watch it, take the file.
+ * The popup: say who to find, start a run, watch it, take the file.
  *
  * Everything it shows comes from the service worker over chrome.runtime messaging --
  * the popup makes no network call itself; Telegram is the worker's to talk to. The
@@ -107,6 +107,7 @@ async function refresh() {
         .filter(Boolean).join(" · ")
     : "";
   showLeads(s.leads);
+  showDecisions(s.decisions || []);
 
   // Three states, two buttons: Start alone, or Pause/Resume beside Stop.
   // A run asleep for the night offers to start now instead of to pause.
@@ -122,6 +123,25 @@ async function refresh() {
 
   $("ver").textContent = "v" + (s.version || chrome.runtime.getManifest().version);
   if (s.stats && s.stats.lastError) $("err").textContent = cap(s.stats.lastError);
+}
+
+let decShown = null;
+
+/** The last people judged, newest first: the verdict, and which lines were not met. */
+function showDecisions(list) {
+  const key = JSON.stringify(list);
+  if (key === decShown) return;             // unchanged: leave it, so it can be read
+  decShown = key;
+  badge("decBadge", list.length ? String(list.length) : "None yet");
+  const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text });
+  $("decList").replaceChildren(...(list.length ? list.map((d) => {
+    const row = el("div", "dec", "");
+    const link = Object.assign(el("a", "", d.name), { href: d.url, target: "_blank", rel: "noreferrer" });
+    row.append(el("span", d.verdict === "YES" ? "v yes" : "v", d.verdict), link);
+    if (d.unmet.length) for (const u of d.unmet) row.append(el("div", "", `✗ ${u.line}: ${u.evidence}`));
+    else row.append(el("div", "muted", d.reason));
+    return row;
+  }) : [el("div", "group muted", "The last 20 people checked appear here, with the reason. Cleared when the browser closes.")]));
 }
 
 function showLeads(l) {
@@ -142,10 +162,21 @@ $("runBtn").addEventListener("click", async () => {
   const type = !running ? "START" : sleeping ? "WAKE" : (paused ? "RESUME" : "PAUSE");
   // Saved first: a limit typed just before the click has not fired "change" yet.
   if (type === "START" || type === "RESUME") await saveLimit();
-  const r = await chrome.runtime.sendMessage({ type });
+  if (type === "START") {
+    const f = await saveFilters();
+    if (f && f.brief && !f.criteria.length) $("err").textContent = "Reading your description...";
+  }
+  $("runBtn").disabled = true;
+  const r = await chrome.runtime.sendMessage({ type }).finally(() => { $("runBtn").disabled = false; });
+  if (type === "START") {
+    // Start may have made the checklist: show what the run is using.
+    $("err").textContent = "";
+    chrome.runtime.sendMessage({ type: "GET_FILTERS" }).then((f) => { if (f) showFilters(f); });
+  }
   if (r && r.startError) {
     $("err").textContent = cap(r.startError);
     if (r.leads && r.leads.limit === null) $("leadLimit").focus();
+    if (r.startSection) document.querySelector(`details[data-section="${r.startSection}"]`).open = true;
   }
   setTimeout(refresh, 300);
 });
@@ -185,57 +216,123 @@ $("histBtn").addEventListener("click", async () => {
   }
 });
 
-// --- filters ----------------------------------------------------------------------
+// --- who to find ------------------------------------------------------------------
 
-const BOXES = {
-  fAI: ["stacks", "ai"], fFull: ["stacks", "fullstack"], fData: ["stacks", "data"],
-  fBS: ["degrees", "bs"], fMS: ["degrees", "ms"], fPhD: ["degrees", "phd"],
-  fMBA: ["degrees", "mba"],
-  fSpeak: ["speaking"], fCompany: ["big_company"], fUni: ["big_university"],
-  aStack: ["all", "stacks"], aBack: ["all", "background"], aDeg: ["all", "degrees"],
-};
+/** The checklist box as a list: one per line, blanks and "1." numbering dropped. */
+const criteriaOf = (text) => String(text || "").split(/\r?\n/)
+  .map((l) => l.replace(/^\s*\d+[.)]\s+/, "").trim()).filter(Boolean);
 
-function showFilters(f) {
-  $("fYears").value = f.min_years;
-  for (const [id, path] of Object.entries(BOXES)) {
-    $(id).checked = !!(path.length === 2 ? f[path[0]][path[1]] : f[path[0]]);
-  }
-  // The summary: the years, and how many boxes are ticked.
-  const ticked = Object.entries(BOXES).filter(([id, p]) =>
-    $(id).checked && p[0] !== "all").length;
-  badge("filtersBadge", `${f.min_years}+ yrs` + (ticked ? ` · ${ticked} ticked` : ""));
+let saved = [];
+
+/** The list of saved searches, on the one whose text is in the boxes, if any is. */
+function showSaved(f) {
+  saved = f.saved || [];
+  const same = saved.find((s) => s.brief === f.brief && s.criteria.join("\n") === f.criteria.join("\n"));
+  $("savedPick").replaceChildren(// Every reply has a list. Without one the worker is older than this popup.
+                                 new Option(f.saved ? "Choose..." : "Reload the extension to see these", ""),
+                                 ...saved.map((s) => new Option(s.name, s.name)));
+  $("savedPick").value = same ? same.name : "";
+  if (same && document.activeElement !== $("saveName")) $("saveName").value = same.name;
+  $("delBtn").hidden = !same;
 }
 
-function readFilters() {
-  const f = { min_years: Math.max(0, Number($("fYears").value) || 0),
-              stacks: {}, degrees: {}, all: {} };
-  for (const [id, path] of Object.entries(BOXES)) {
-    if (path.length === 2) f[path[0]][path[1]] = $(id).checked;
-    else f[path[0]] = $(id).checked;
-  }
-  return f;
+function showFilters(f) {
+  showSaved(f);
+  // Not while being typed in: a save from elsewhere would wipe what is half written.
+  if (document.activeElement !== $("fBrief")) $("fBrief").value = f.brief;
+  if (document.activeElement !== $("fCriteria")) $("fCriteria").value = f.criteria.join("\n");
+  const n = f.criteria.length;
+  badge("filtersBadge", n ? `${n} requirement${n === 1 ? "" : "s"}` : f.brief ? "No checklist yet" : "Not set",
+        n ? "on" : "wait");
 }
 
 async function saveFilters() {
-  const f = await chrome.runtime.sendMessage({ type: "SET_FILTERS", filters: readFilters() });
+  const f = await chrome.runtime.sendMessage({ type: "SET_FILTERS", filters: {
+    brief: $("fBrief").value.trim(), criteria: criteriaOf($("fCriteria").value) } });
   if (f) showFilters(f);
+  return f;
 }
 
-$("fYears").addEventListener("change", saveFilters);
-for (const id of Object.keys(BOXES)) $(id).addEventListener("change", saveFilters);
+$("fCriteria").addEventListener("change", saveFilters);
+
+$("savedPick").addEventListener("change", () => {
+  disarmDelete();
+  const s = saved.find((x) => x.name === $("savedPick").value);
+  if (!s) return;
+  $("fBrief").value = s.brief;
+  $("fCriteria").value = s.criteria.join("\n");
+  $("briefStatus").textContent = "";
+  saveFilters();
+});
+
+$("saveBtn").addEventListener("click", async () => {
+  const name = $("saveName").value.trim();
+  const filters = { brief: $("fBrief").value.trim(), criteria: criteriaOf($("fCriteria").value) };
+  if (!name || !(filters.brief || filters.criteria.length)) {
+    $("briefStatus").textContent = name ? "Describe the person first." : "Give the search a name first.";
+    return;
+  }
+  const f = await chrome.runtime.sendMessage({ type: "SAVE_SEARCH", name, filters });
+  if (f) { showFilters(f); $("briefStatus").textContent = `Saved as "${name}".`; }
+});
+
+// Two presses, like Clear results.
+let deleteArmed = null;
+
+function disarmDelete() {
+  clearTimeout(deleteArmed);
+  deleteArmed = null;
+  $("delBtn").textContent = "Delete";
+}
+
+$("delBtn").addEventListener("click", async () => {
+  if (!deleteArmed) {
+    deleteArmed = setTimeout(disarmDelete, 4000);
+    $("delBtn").textContent = "Sure?";
+    return;
+  }
+  disarmDelete();
+  const name = $("savedPick").value;
+  const f = await chrome.runtime.sendMessage({ type: "DELETE_SEARCH", name });
+  if (f) { showFilters(f); $("briefStatus").textContent = `Deleted "${name}". Press Save to bring it back.`; }
+});
+// A changed description makes the old checklist wrong: it is cleared, and Make checklist
+// (or Start, which reads the description when there is no checklist) makes a new one.
+$("fBrief").addEventListener("change", () => {
+  if ($("fCriteria").value.trim()) {
+    $("fCriteria").value = "";
+    $("briefStatus").textContent = "Description changed - press Make checklist.";
+  }
+  saveFilters();
+});
+
+$("briefBtn").addEventListener("click", async () => {
+  const brief = $("fBrief").value.trim();
+  if (!brief) { $("briefStatus").textContent = "Describe the person first."; return; }
+  $("briefBtn").disabled = true;
+  $("briefStatus").textContent = "Reading your description...";
+  try {
+    const f = await chrome.runtime.sendMessage({ type: "SET_BRIEF", brief });
+    if (!f) return;
+    showFilters(f);
+    $("briefStatus").textContent = f.briefError
+      ? cap(`Could not make a checklist: ${f.briefError}`)
+      : "Check the list and edit any line that is wrong.";
+  } finally {
+    $("briefBtn").disabled = false;
+  }
+});
 
 chrome.runtime.sendMessage({ type: "GET_FILTERS" }).then((f) => { if (f) showFilters(f); })
   .catch(() => {});
 
-// --- AI check -----------------------------------------------------------------------
+// --- AI -----------------------------------------------------------------------------
 
 // Until "Check keys" has loaded what the keys can call. Kept in step with ai.js.
 const GEMINI_FALLBACK_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest"];
 const ANTHROPIC_FALLBACK_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"];
 
 function showAi(a) {
-  $("aiOn").checked = !!a.on;
-  $("aiSettings").hidden = !a.on;
   const isAnthropic = a.provider === "anthropic";
   $("aiProvider").value = isAnthropic ? "anthropic" : "gemini";
 
@@ -253,15 +350,13 @@ function showAi(a) {
 
   $("aiStatus").textContent = a.summary || "";
 
-  if (!a.on) badge("aiBadge", "Off");
-  else if (!keys.length) badge("aiBadge", "On · no keys", "wait");
-  else badge("aiBadge", `On · ${model}`, "on");
+  if (keys.length) badge("aiBadge", model, "on");
+  else badge("aiBadge", "Add a key", "wait");
 }
 
 function readAi() {
   const isAnthropic = $("aiProvider").value === "anthropic";
   const base = {
-    on: $("aiOn").checked,
     provider: $("aiProvider").value,
   };
   if (isAnthropic) {
@@ -279,7 +374,7 @@ async function saveAi() {
   if (a) showAi(a);
 }
 
-for (const id of ["aiOn", "aiKeys", "aiModel"]) $(id).addEventListener("change", saveAi);
+for (const id of ["aiKeys", "aiModel"]) $(id).addEventListener("change", saveAi);
 
 // The provider alone: the key box still shows the other provider's keys at this point,
 // and saving it would file them under the new one.

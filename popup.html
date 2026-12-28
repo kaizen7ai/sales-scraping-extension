@@ -53,6 +53,7 @@
   button.ghost:hover { background:var(--bg); filter:none; }
   button.pause { background:var(--warn-soft); color:var(--warn); border-color:var(--warn); }
   button.stop { background:var(--no-soft); color:var(--no); border-color:var(--no); }
+  button.fit { width:auto; flex:0 0 auto; }
   button.link { width:auto; background:transparent; color:var(--muted); border-color:transparent;
                 font-weight:500; font-size:11px; min-height:24px; }
   button.link.danger { color:var(--no); }
@@ -90,15 +91,8 @@
   .glabel { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted);
             margin-bottom:3px; }
   .glabel .name { flex:1; font-weight:600; color:var(--ink); }
-  .glabel label { display:inline-flex; align-items:center; gap:3px; cursor:pointer; }
-  .checks { display:flex; flex-wrap:wrap; gap:4px; }
-  .checks label { display:inline-flex; align-items:center; gap:4px; cursor:pointer;
-                  white-space:nowrap; padding:2px 7px; border:1px solid var(--line);
-                  border-radius:999px; }
-  .checks label:has(input:checked) { border-color:var(--accent); background:var(--accent-soft); }
-  .checks.stack { flex-direction:column; gap:5px; }
-  .checks.stack label, .checks.stack label:has(input:checked) {
-    border:0; padding:0; border-radius:0; background:none; white-space:normal; }
+  .checks { display:flex; flex-direction:column; gap:5px; }
+  .checks label { display:inline-flex; align-items:center; gap:4px; cursor:pointer; }
   .inline { display:flex; align-items:center; justify-content:space-between; gap:8px; }
   .num { width:52px; font:inherit; padding:2px 5px; border-radius:6px; text-align:right;
          border:1px solid var(--line); background:var(--card); color:var(--ink); }
@@ -106,9 +100,14 @@
            border:1px solid var(--line); background:var(--card); color:var(--ink); }
   .field:focus, .num:focus { outline:2px solid var(--accent-soft); border-color:var(--accent); }
   textarea.field { resize:vertical; font-family:ui-monospace,Consolas,monospace; font-size:11px; }
+  textarea.prose { font-family:inherit; font-size:12px; }
   /* Keys are credentials: dotted out unless the box is being edited. */
   .secret:not(:focus) { -webkit-text-security:disc; }
   @supports not (-webkit-text-security:disc) { .secret:not(:focus) { filter:blur(4px); } }
+  .dec { padding:7px 0; border-bottom:1px solid var(--line); font-size:11px; word-break:break-word; }
+  .dec:last-child { border-bottom:0; padding-bottom:0; }
+  .dec a { color:var(--ink); font-weight:600; }
+  .dec .v { font-weight:600; margin-right:5px; color:var(--no); } .dec .v.yes { color:var(--yes); }
   .hint { font-size:10px; color:var(--faint); margin-top:3px; }
   .foot { display:flex; justify-content:center; gap:4px; }
 </style>
@@ -155,74 +154,67 @@
     <div class="err" id="err"></div>
   </div>
 
-  <!-- What a lead page must show to qualify. Saved as it is changed, and read for every
-       profile, so a change applies from the next one on. Each group passes on any one
-       ticked box, or on every one with its "Match all" ticked. -->
+  <!-- Who to find, in the user's words, and the checklist the AI made of them. A profile
+       qualifies only when it meets every line. Fixed for a run at Start. -->
   <details class="card" data-section="filters">
-    <summary><span class="title">Filters</span><span class="badge" id="filtersBadge"></span></summary>
+    <summary><span class="title">Who to find</span><span class="badge" id="filtersBadge"></span></summary>
     <div class="body">
-      <div class="group inline"><span class="glabel"><span class="name">Min. experience</span></span>
-        <span><input id="fYears" class="num" type="number" min="0" max="50" step="1"> yrs</span></div>
       <div class="group">
-        <div class="glabel"><span class="name">Tech stack</span>
-          <label title="Every ticked box must match, instead of any one"><input type="checkbox" id="aStack"> Match all</label></div>
-        <div class="checks">
-          <label><input type="checkbox" id="fAI"> AI</label>
-          <label><input type="checkbox" id="fFull"> Full-stack</label>
-          <label><input type="checkbox" id="fData"> Data</label>
-        </div>
+        <div class="glabel"><span class="name">Saved search</span></div>
+        <select id="savedPick" class="field"></select>
       </div>
       <div class="group">
-        <div class="glabel"><span class="name">Background</span>
-          <label title="Every ticked box must match, instead of any one"><input type="checkbox" id="aBack"> Match all</label></div>
-        <div class="checks">
-          <label><input type="checkbox" id="fSpeak"> Speaking</label>
-          <label><input type="checkbox" id="fCompany"> Big company</label>
-          <label><input type="checkbox" id="fUni"> Big university</label>
-        </div>
+        <div class="glabel"><span class="name">Describe the person</span></div>
+        <textarea id="fBrief" class="field prose" rows="3" spellcheck="true"
+                  placeholder="e.g. Financial analyst with a CFA, 10+ years of experience in investment banking"></textarea>
+      </div>
+      <div class="btns"><button id="briefBtn" class="ghost">Make checklist</button></div>
+      <div class="group">
+        <div class="glabel"><span class="name">Checklist</span><span>one per line, editable</span></div>
+        <textarea id="fCriteria" class="field prose" rows="5" spellcheck="true"
+                  placeholder="Made from your description. People must meet every line."></textarea>
+        <div class="hint">Changes apply from the next Start.</div>
       </div>
       <div class="group">
-        <div class="glabel"><span class="name">Degree</span>
-          <label title="Every ticked box must match, instead of any one"><input type="checkbox" id="aDeg"> Match all</label></div>
-        <div class="checks">
-          <label><input type="checkbox" id="fBS"> BS</label>
-          <label><input type="checkbox" id="fMS"> MS</label>
-          <label><input type="checkbox" id="fPhD"> PhD</label>
-          <label><input type="checkbox" id="fMBA"> MBA</label>
+        <div class="glabel"><span class="name">Save this search as</span></div>
+        <div class="btns" style="margin-top:0">
+          <input id="saveName" class="field" type="text" maxlength="40" placeholder="e.g. Cardiologists">
+          <button id="saveBtn" class="ghost fit">Save</button>
+          <button id="delBtn" class="ghost fit" hidden>Delete</button>
         </div>
       </div>
+      <div class="err" id="briefStatus" style="margin-top:6px"></div>
     </div>
   </details>
 
-  <!-- AI judges the role, tech stack and background of profiles that passed the
-       keyword checks. No key working: the keyword rules decide, as with this off. -->
+  <!-- Why the last few people were taken or turned away, to correct the checklist by. -->
+  <details class="card" data-section="decisions">
+    <summary><span class="title">Recent decisions</span><span class="badge" id="decBadge"></span></summary>
+    <div class="body" id="decList"></div>
+  </details>
+
+  <!-- The AI that reads the description and judges every profile. -->
   <details class="card" data-section="ai">
-    <summary><span class="title">AI check</span><span class="badge" id="aiBadge">Off</span></summary>
+    <summary><span class="title">AI</span><span class="badge" id="aiBadge"></span></summary>
     <div class="body">
-      <div class="group checks stack">
-        <label><input type="checkbox" id="aiOn"> Use AI for profiles that pass the keywords</label>
+      <div class="group">
+        <div class="glabel"><span class="name">Provider</span></div>
+        <select id="aiProvider" class="field">
+          <option value="gemini">Gemini (Google)</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+        </select>
       </div>
-      <!-- Only with the check on: off, none of it is used. -->
-      <div id="aiSettings" hidden>
-        <div class="group">
-          <div class="glabel"><span class="name">Provider</span></div>
-          <select id="aiProvider" class="field">
-            <option value="gemini">Gemini (Google)</option>
-            <option value="anthropic">Anthropic (Claude)</option>
-          </select>
-        </div>
-        <div class="group">
-          <div class="glabel"><span class="name">API keys</span><span>one per line</span></div>
-          <textarea id="aiKeys" class="field secret" rows="2" spellcheck="false" autocomplete="off"
-                    placeholder="AIza..."></textarea>
-        </div>
-        <div class="group">
-          <div class="glabel"><span class="name">Model</span></div>
-          <select id="aiModel" class="field"></select>
-        </div>
-        <div class="btns"><button id="aiCheckBtn" class="ghost">Check keys and load models</button></div>
-        <div class="err" id="aiStatus" style="margin-top:6px"></div>
+      <div class="group">
+        <div class="glabel"><span class="name">API keys</span><span>one per line</span></div>
+        <textarea id="aiKeys" class="field secret" rows="2" spellcheck="false" autocomplete="off"
+                  placeholder="AIza..."></textarea>
       </div>
+      <div class="group">
+        <div class="glabel"><span class="name">Model</span></div>
+        <select id="aiModel" class="field"></select>
+      </div>
+      <div class="btns"><button id="aiCheckBtn" class="ghost">Check keys and load models</button></div>
+      <div class="err" id="aiStatus" style="margin-top:6px"></div>
     </div>
   </details>
 
@@ -246,7 +238,7 @@
       <div class="group inline"><span class="glabel"><span class="name">Send links every</span></span>
         <span><input id="tgBatch" class="num" type="number" min="0" max="200" step="1"
                      title="1 = as soon as each is found. 0 = no links. What is left over is sent when the run pauses or ends."> leads</span></div>
-      <div class="group checks stack">
+      <div class="group checks">
         <label title="Starts, stops and why, pauses, sleep, wake-up and AI problems"><input type="checkbox" id="tgEvents"> Send run updates</label>
         <label title="/status /start /stop /pause /resume /limit /wake from this chat. Needs a bot of its own: two copies cannot read one bot."><input type="checkbox" id="tgCommands"> Accept commands from this chat</label>
       </div>

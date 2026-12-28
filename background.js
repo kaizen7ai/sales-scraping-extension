@@ -6,7 +6,7 @@
  *   ENRICH   opens the lead page of everyone captured, reads the full
  *            profile, scores it. 1 page load per person -- the expensive, exposed stage.
  *
- * Scoring is keyword rules (qualify.js) and the run's results live in
+ * The AI decides who qualifies, against the user's criteria (ai.js). The results live in
  * chrome.storage.local (results.js). The deliverable is each qualified lead's URL, sent
  * to the user's Telegram chat in batches when a bot is set up (telegram.js), and
  * downloadable as a .txt either way. Only the history is kept between runs (history.js):
@@ -25,9 +25,7 @@
  * survive a restart is in chrome.storage, and every loop is re-entrant.
  */
 
-import { classify, precheck, verdictOf } from "./qualify.js";
 import * as ai from "./ai.js";
-import { DEFAULT_RULES } from "./rules.js";
 import { loadConfig } from "./config.js";
 import * as results from "./results.js";
 import { notifyTelegram, finishedMessage, getTelegram, setTelegram, notifyEvent as tgEvent,
@@ -74,41 +72,144 @@ async function state() {
 }
 const setState = (patch) => chrome.storage.session.set(patch);
 
-/** The persona: the stored copy if the options page has written one, else the default. */
-async function rules() {
-  const { rules: stored } = await chrome.storage.local.get("rules");
-  return { ...DEFAULT_RULES, ...(stored || {}) };
-}
-
-/**
- * The popup's filters: minimum years, and three groups of checks -- tech stack,
- * background, degrees. `all` holds each group's AND box: off, any one ticked check in the
- * group is enough. Read for every lead, so a change in the popup applies from the next
- * profile on.
- */
-const DEFAULT_FILTERS = {
-  min_years: 10,
-  stacks: { ai: false, fullstack: false, data: false },
-  speaking: false,
-  big_company: false,
-  big_university: false,
-  degrees: { bs: false, ms: false, phd: false, mba: false },
-  all: { stacks: false, background: false, degrees: false },
-};
+// --- who to find ------------------------------------------------------------------
+//
+// `brief` is what the user wrote; `criteria` is the brief as the AI read it, one line
+// each, which the user may have edited.
+//
+// The criteria are frozen into the run at Start, in session storage beside the rest of
+// the run's state: an edit made mid-run applies from the next Start, so one run judges
+// everyone by the same list, and a restarted worker picks up the same list.
 
 async function filters() {
   const { filters: f } = await chrome.storage.local.get("filters");
-  const s = f || {};
-  // Degrees used to sit behind an on/off box that hid the ticks without clearing them.
-  // A setting saved with that box off asked for no degree, whatever was ticked under it.
-  const degrees = s.degrees && s.degrees.on === false ? {} : s.degrees || {};
-  const { on, ...ticked } = degrees;
   return {
-    ...DEFAULT_FILTERS, ...s,
-    stacks: { ...DEFAULT_FILTERS.stacks, ...(s.stacks || {}) },
-    degrees: { ...DEFAULT_FILTERS.degrees, ...ticked },
-    all: { ...DEFAULT_FILTERS.all, ...(s.all || {}) },
+    brief: String((f && f.brief) || ""),
+    criteria: (f && Array.isArray(f.criteria) ? f.criteria : [])
+      .map((c) => String(c || "").trim()).filter(Boolean),
   };
+}
+
+async function saveFilters({ brief, criteria }) {
+  await chrome.storage.local.set({ filters: { brief, criteria } });
+  return filters();
+}
+
+/**
+ * Have the AI read a brief into criteria, and keep them -- unless the brief was changed
+ * while it was reading. A failure keeps the criteria there were.
+ */
+async function interpretBrief(brief) {
+  const r = await ai.parseBrief(brief);
+  if (r.ok && (await filters()).brief === brief) await saveFilters({ brief, criteria: r.criteria });
+  return r;
+}
+
+// Saved searches: { name, brief, criteria }. These three are there to start from. Once the
+// user saves or deletes one, the stored list is the whole list -- unless it is empty: with
+// everything deleted, these come back.
+const STARTERS = [
+  { name: "Software", brief: "Software engineer working in AI, full-stack or data, 10+ years of experience",
+    criteria: ["Current job is hands-on software work or technical leadership of it",
+               "Has worked in AI, full-stack development or data engineering",
+               "Has at least 10 years of professional experience"] },
+  { name: "Finance", brief: "Finance professional with 10+ years of experience",
+    criteria: ["Current job is in finance, such as financial analysis, investment, accounting or corporate finance",
+               "Has at least 10 years of experience in finance"] },
+  { name: "Medical", brief: "Medical doctor with 10+ years of experience",
+    criteria: ["Is a qualified medical doctor",
+               "Currently works in clinical practice or medical research",
+               "Has at least 10 years of experience in medicine"] },
+];
+
+async function savedSearches() {
+  const { savedSearches: s } = await chrome.storage.local.get("savedSearches");
+  return Array.isArray(s) && s.length ? s : STARTERS;
+}
+
+/** Save under a name, replacing the one that has it. */
+async function saveSearch({ name, brief, criteria }) {
+  const list = (await savedSearches()).filter((s) => s.name.toLowerCase() !== name.toLowerCase());
+  await chrome.storage.local.set({ savedSearches:
+    [...list, { name, brief, criteria }].sort((a, b) => a.name.localeCompare(b.name)) });
+}
+
+async function deleteSearch(name) {
+  await chrome.storage.local.set({ savedSearches: (await savedSearches()).filter((s) => s.name !== name) });
+}
+
+const filtersReply = async () => ({ ...(await filters()), saved: await savedSearches() });
+
+// --- recent decisions ---------------------------------------------------------------
+//
+// Why the last few people were taken or turned away, so a checklist can be corrected.
+// In session storage: it is in memory only, and gone when the browser closes.
+
+const DECISIONS_KEEP = 20;
+
+async function noteDecision(name, url, r, criteria) {
+  const { decisions = [] } = await chrome.storage.session.get("decisions");
+  const unmet = r.checks.filter((c) => !c.met && criteria[c.n - 1])
+    .map((c) => ({ line: criteria[c.n - 1], evidence: c.evidence }));
+  await chrome.storage.session.set({ decisions:
+    [{ name, url, verdict: r.verdict, reason: r.reason, unmet }, ...decisions].slice(0, DECISIONS_KEEP) });
+}
+
+async function runCriteria() {
+  const { runCriteria: c } = await chrome.storage.session.get("runCriteria");
+  return Array.isArray(c) && c.length ? c : null;
+}
+
+/**
+ * Before a run: check there is an AI to ask and criteria to ask it about, interpreting
+ * the brief if nobody has yet. { ok, criteria } or { ok: false, error, section }, where
+ * `section` is the part of the popup that needs filling in.
+ */
+async function prepareFilter() {
+  const cfg = await ai.getAi();
+  if (!ai.aiReady(cfg)) {
+    return { ok: false, section: "ai", error: `add a ${ai.providerName(cfg)} API key first` };
+  }
+  const f = await filters();
+  if (f.criteria.length) return { ok: true, criteria: f.criteria };
+  if (!f.brief.trim()) {
+    return { ok: false, section: "filters", error: "describe who you want to find first" };
+  }
+  const r = await interpretBrief(f.brief);
+  return r.ok ? { ok: true, criteria: r.criteria }
+    : { ok: false, section: "filters", error: `the description could not be read (${r.error})` };
+}
+
+/**
+ * An AI call, made to succeed or to stop trying.
+ *
+ * A temporary failure -- keys rate limited, a timeout, a 5xx -- is waited out, visibly,
+ * up to three times. Anything else pauses the run and says why: there is nothing to
+ * fall back on, and nobody should be judged by a guess. Resume asks again. Returns the
+ * result, or null if the run was stopped.
+ */
+async function withAi(call, doing) {
+  let tries = 0;
+  for (;;) {
+    const r = await call();
+    if (r.switchedFrom) {
+      const name = ai.providerName(await ai.getAi());
+      noteEvent(`${name} model ${r.switchedFrom} is no longer available - switched to ${r.model}`);
+    }
+    if (r.ok) return r;
+    if (!(await state()).running) return null;
+    if (!r.persistent && tries < 3) {
+      tries++;
+      await waitFor(r.retryInMs, `AI busy - asking again about ${doing}`);
+      if (!(await state()).running) return null;
+      continue;
+    }
+    const why = `the AI is not answering (${r.error}) - check the AI section, then Resume`;
+    await pause(true, { event: why, heading: "AI not answering" });
+    await bumpStat(why);
+    if (!(await waitWhilePaused())) return null;
+    tries = 0;
+  }
 }
 
 async function bumpStat(message) {
@@ -336,6 +437,9 @@ async function runStart(given = undefined) {
   // A second loop beside a live one would drive the same tabs and wipe its results.
   if ((await state()).running) return { ok: false, error: "a run is already going" };
   if ((await getLimit()) === null) return { ok: false, error: NEED_LIMIT };
+  // Before anything is reset: a refused start must leave the last run as it was.
+  const prepared = await prepareFilter();
+  if (!prepared.ok) return prepared;
   // Started by hand at night: the person wants it running now, not at the wake-up.
   if (await skipTonightsSleep()) {
     noteEvent("Start pressed during the night - skipping the rest of tonight's sleep");
@@ -363,11 +467,13 @@ async function runStart(given = undefined) {
     tabId: onSearch ? tab.id : null, page: 0,
     current: null, currentName: null, nextAt: 0, stopReason: null, paused: false,
     stats: { streak: 0, lastError: null },
+    runCriteria: prepared.criteria, ...(onSearch ? { decisions: [] } : {}),
   });
 
   noteEvent(onSearch
     ? `Started: capture and read the search at ${tab.url}`
     : `Started: reading the ${waiting} queued lead(s) - no search to capture`);
+  noteEvent("Looking for: " + prepared.criteria.map((c, i) => `${i + 1}. ${c}`).join(" "));
   launch(onSearch ? tab : null);
   return { ok: true, phases: onSearch ? "capture + enrich" : "enrich" };
 }
@@ -684,7 +790,8 @@ async function runEnrich(cfg, limit = 0) {
   const c = cfg.enrich;
   const between = c.between_ms;
   const breaker = c.failure_breaker;
-  const q = await rules();
+  const criteria = await runCriteria();
+  if (!criteria) return stop("the run's criteria were lost - press Start again");
   let done = 0;
   let closedInARow = 0;
 
@@ -727,11 +834,20 @@ async function runEnrich(cfg, limit = 0) {
       closedInARow = 0;
       done++;
 
-      // The verdict is decided here, from the card fields plus whatever the lead page
-      // added: keywords first, then the AI for what passed them (decide, below).
+      // The AI decides, from the card fields plus whatever the lead page added.
       let verdict = null;
       if (data.ok) {
-        verdict = verdictOf(await decide({ ...lead, ...data }, q, await filters()));
+        // Card values stand in where the lead page came back empty.
+        const profile = { ...lead, ...data, full_name: data.full_name || lead.full_name,
+                          title: data.title || lead.title,
+                          company: data.company || lead.company };
+        const r = await withAi(() => ai.judgeProfile(profile, criteria),
+                               lead.full_name || "the profile");
+        // Stopped while waiting for the AI. The lead was never recorded, so it is still on
+        // the queue for the next Start.
+        if (!r) return;
+        verdict = r.verdict;
+        await noteDecision(profile.full_name || "(no name)", results.urlFor(profile), r, criteria);
       }
       // A YES is checked against the history by URL. Someone new goes to the download
       // list and to Telegram, and counts towards the limit; someone found before is left
@@ -791,49 +907,6 @@ async function runEnrich(cfg, limit = 0) {
   }
 }
 
-/**
- * One profile's verdict.
- *
- * With the AI check off, or no keys, it is the keyword verdict, as it always was. With
- * it on: the keyword pre-check first (title, excluded terms, years, degree), and only
- * what passes goes to the AI, which judges the role, the stack and the background.
- * When no key works the keyword verdict decides that profile instead, and the reason
- * says so -- a run never stops for want of an AI.
- */
-let aiDown = false;                         // said once per outage, not once per profile
-
-async function decide(profile, q, f) {
-  const cfg = await ai.getAi();
-  if (!cfg.on || !ai.activeKeys(cfg).length) return classify(profile, q, f);
-  const name = ai.providerName(cfg);
-
-  const pre = precheck(profile, q, f);
-  if (!pre.fit) return pre;
-
-  const r = await ai.judgeWithAi(profile, f);
-  if (r.switchedFrom) {
-    noteEvent(`${name} model ${r.switchedFrom} is no longer available - switched to ${r.model}` +
-              (r.ok ? "" : ", which did not answer either"));
-  }
-  if (r.ok) {
-    if (aiDown) {
-      aiDown = false;
-      noteEvent(`${name} answering again - the AI check is back on`);
-    }
-    return { fit: r.verdict === "YES", disqualifiers: r.verdict === "YES" ? [] : ["ai"],
-             reasons: [`AI (${r.model}, key ${r.keyNo}): ${r.reason} [keywords: ${pre.reasons[0]}]`] };
-  }
-
-  const fallback = classify(profile, q, f);
-  if (!aiDown) {
-    aiDown = true;
-    noteEvent(`No ${name} key worked - keyword rules decide until one does (${r.error})`);
-    await bumpStat(`AI check unavailable, keyword rules deciding: ${r.error}`);
-  }
-  return { ...fallback,
-           reasons: [`Keywords (no ${name} key worked): ${fallback.reasons[0] || ""}`] };
-}
-
 // --- Telegram commands ------------------------------------------------------------
 
 /** A tab that has finished loading `url`, in a window of its own if there is none. */
@@ -862,6 +935,8 @@ async function remoteStart(arg) {
   if ((await state()).running) return { ok: false, error: "a run is already going" };
   // Here as well as in runStart: a refused start must not open the search first.
   if ((await getLimit()) === null) return { ok: false, error: NEED_LIMIT };
+  const prepared = await prepareFilter();
+  if (!prepared.ok) return prepared;
   const SEARCH = /^https:\/\/www\.linkedin\.com\/sales\/search\//i;
   const run = await results.getRun();
   if (arg && !SEARCH.test(arg)) {
@@ -939,7 +1014,11 @@ async function statusText() {
   lines.push(`YES ${c.yes || 0} · NO ${c.no || 0}`);
   lines.push(`Leads: ${s.leads.sent} sent · ${s.leads.notSent} found, not sent · ${limitText(s.leads)}`);
   const a = await ai.getAi();
-  lines.push(`AI check: ${a.on ? `on (${esc(ai.activeModel(a))}) - ${esc(await ai.aiSummary(a))}` : "off"}`);
+  // A run's criteria are the ones frozen at its Start; between runs, the popup's.
+  const criteria = (s.running && await runCriteria()) || (await filters()).criteria;
+  lines.push("Looking for: " + (criteria.length
+    ? esc(criteria.map((c, i) => `${i + 1}. ${c}`).join(" ")) : "not set yet"));
+  lines.push(`AI: ${esc(ai.activeModel(a))} - ${esc(await ai.aiSummary(a))}`);
   const why = s.stopReason || (s.stats && s.stats.lastError);
   if (why) lines.push(`Last: ${esc(why)}`);
   return lines.join("\n");
@@ -1021,6 +1100,7 @@ async function snapshot() {
     ...s,
     downloads: toDownload.length,
     version: VERSION,
+    decisions: (await chrome.storage.session.get("decisions")).decisions || [],
     counts: run.counts,
     pending: run.pending.length,
     qualified: run.qualified.length,
@@ -1069,7 +1149,7 @@ async function settingsReply() {
 
 const MESSAGES = new Set(["STATE", "START", "STOP", "PAUSE", "RESUME", "CLEAR",
                           "DOWNLOAD", "HISTORY_TEXT", "WAKE",
-                          "GET_FILTERS", "SET_FILTERS",
+                          "GET_FILTERS", "SET_FILTERS", "SET_BRIEF", "SAVE_SEARCH", "DELETE_SEARCH",
                           "GET_SETTINGS", "SET_SETTINGS", "TEST_TELEGRAM",
                           "GET_AI", "SET_AI", "AI_CHECK", "SET_LIMIT",
                           "PROGRESS"]);
@@ -1079,7 +1159,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg.type === "START") {
       const r = await runStart();
-      sendResponse({ ...(await snapshot()), startError: r.ok ? null : r.error });
+      sendResponse({ ...(await snapshot()), startError: r.ok ? null : r.error,
+                     startSection: r.section || null });
     } else if (msg.type === "SET_LIMIT") {
       await saveLimit(msg.limit);
       sendResponse(await snapshot());
@@ -1107,10 +1188,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     } else if (msg.type === "HISTORY_TEXT") {
       sendResponse(await history.historyText());
     } else if (msg.type === "GET_FILTERS") {
-      sendResponse(await filters());
+      sendResponse(await filtersReply());
     } else if (msg.type === "SET_FILTERS") {
-      await chrome.storage.local.set({ filters: msg.filters });
-      sendResponse(await filters());
+      await saveFilters(msg.filters || {});
+      sendResponse(await filtersReply());
+    } else if (msg.type === "SAVE_SEARCH") {
+      const name = String(msg.name || "").trim().slice(0, 40);
+      const f = await saveFilters(msg.filters || {});
+      if (name && (f.brief || f.criteria.length)) await saveSearch({ name, ...f });
+      sendResponse(await filtersReply());
+    } else if (msg.type === "DELETE_SEARCH") {
+      await deleteSearch(msg.name);
+      sendResponse(await filtersReply());
+    } else if (msg.type === "SET_BRIEF") {
+      const brief = String(msg.brief || "").trim();
+      await saveFilters({ brief, criteria: (await filters()).criteria });
+      const r = await interpretBrief(brief);
+      sendResponse({ ...(await filtersReply()), briefError: r.ok ? null : r.error });
     } else if (msg.type === "GET_SETTINGS") {
       sendResponse(await settingsReply());
     } else if (msg.type === "SET_SETTINGS") {

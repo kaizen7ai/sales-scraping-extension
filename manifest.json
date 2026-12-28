@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Harvester",
-  "version": "2.8.0",
-  "description": "Captures Sales Navigator search results and reads lead pages in your logged-in browser, scores them against your persona locally, and sends the qualified URLs to your Telegram chat.",
+  "version": "3.0.0",
+  "description": "Reads Sales Navigator search results, has AI check each profile against your description, and sends matches to Telegram.",
   "permissions": [
     "tabs",
     "storage",
